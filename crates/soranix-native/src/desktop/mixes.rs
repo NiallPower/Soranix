@@ -1,6 +1,7 @@
 //! Mixed playlists: lists of Soranix's own, with songs of every service. And what there is to
 //! know about one song.
 use super::*;
+use std::collections::HashSet;
 
 /// The op of a list that is one of these playlists (see `Library::source_of`).
 pub(super) const MIX: &str = "mix";
@@ -20,11 +21,36 @@ pub(super) fn free_name(taken: &[MixedPlaylist], name: &str) -> String {
 fn same(s: &SavedTrack, t: &Track) -> bool {
     s.service == t.service && s.id == t.id && (t.service != 0 || s.uri == t.uri.as_str())
 }
+fn mixed_rows(tracks: &[SavedTrack]) -> Vec<Track> {
+    tracks.iter().enumerate().filter_map(|(i, saved)| {
+        let mut track = saved.to_track()?;
+        // Sorting, filtering and unreadable saved entries can change the displayed row number.
+        track.spot = Some(reorder::Spot::At(i));
+        Some(track)
+    }).collect()
+}
+fn saved_index(tracks: &[SavedTrack], picked: &Track) -> Option<usize> {
+    let Some(reorder::Spot::At(i)) = picked.spot else { return None };
+    tracks.get(i).filter(|s| same(s, picked)).map(|_| i)
+}
+fn remove_picked(tracks: &mut Vec<SavedTrack>, picked: &[Track]) {
+    let gone: HashSet<_> = picked.iter().filter_map(|t| saved_index(tracks, t)).collect();
+    let mut i = 0;
+    tracks.retain(|_| {
+        let keep = !gone.contains(&i);
+        i += 1;
+        keep
+    })
+}
 /// Move one song up (-1) or down (1) in a list. The place it has now, if it moved.
 fn shift(songs: &mut [SavedTrack], at: usize, by: isize) -> Option<usize> {
     let to = at.checked_add_signed(by).filter(|to| *to < songs.len())?;
     songs.swap(at, to);
     Some(to)
+}
+fn move_picked(songs: &mut [SavedTrack], picked: &Track, by: isize) -> Option<usize> {
+    let at = saved_index(songs, picked)?;
+    shift(songs, at, by)
 }
 impl App {
     fn change_mix<T>(&self, name: &str, f: impl FnOnce(&mut MixedPlaylist) -> T) -> Option<T> {
@@ -67,9 +93,23 @@ impl App {
     }
     /// Asks for a name and keeps songs under it; the name it got.
     pub(super) fn ask_mix(self: &Rc<Self>, songs: &[Track]) -> Option<String> {
-        let v = self.prompt("New list", &["Playlist name"], false)?;
+        let title = popup::tr(self.language(), "New list");
+        let label = popup::tr(self.language(), "Playlist name");
+        let v = self.prompt(&title, &[&label], false)?;
         let name = v[0].as_str().unwrap_or("").trim();
         (!name.is_empty()).then(|| self.new_mix(name, songs))
+    }
+    pub(super) fn save_up_next(self: &Rc<Self>) {
+        // Playback can advance while the name prompt is open.
+        let songs: Vec<_> = self.p.borrow().queue.upcoming_tracks().cloned().collect();
+        if songs.is_empty() {
+            return;
+        }
+        if let Some(name) = self.ask_mix(&songs) {
+            let text =
+                popup::tr(self.language(), "Saved {name} to My lists").replace("{name}", &name);
+            self.say(&text, 3000);
+        }
     }
     /// Moves a song of a list up (-1) or down (1), or takes it out. Its new place.
     pub(super) fn change_song(
@@ -169,7 +209,7 @@ impl App {
         cfg.mixed_playlists
             .iter()
             .find(|m| m.name == name)
-            .map(|m| m.tracks.iter().filter_map(SavedTrack::to_track).collect())
+            .map(|m| mixed_rows(&m.tracks))
             .unwrap_or_default()
     }
     pub(super) fn open_mixed_playlist(self: &Rc<Self>, name: &str) {
@@ -190,35 +230,39 @@ impl App {
         let Some(name) = self.lib.open_mix() else {
             return;
         };
+        let version = self.lib.rows_version();
         if !songs.is_empty() {
             let (a, n, gone) = (self.clone(), name.clone(), songs.to_vec());
             items.push((
                 "Remove from this playlist".into(),
                 Box::new(move || {
+                    if a.lib.rows_version() != version {
+                        return;
+                    }
                     a.change_mix(&n, |m| {
-                        m.tracks.retain(|s| !gone.iter().any(|t| same(s, t)))
+                        remove_picked(&mut m.tracks, &gone)
                     });
                     a.open_mixed_playlist(&n)
                 }),
             ));
         }
         if let [one] = songs {
-            // (the same song can be in it twice: the picked row is the one that moves)
-            let row = self.lib.table.selected().first().copied().unwrap_or(0);
             for (label, by) in [("Move up", -1), ("Move down", 1)] {
                 let (a, n, t) = (self.clone(), name.clone(), one.clone());
                 items.push((
                     label.into(),
                     Box::new(move || {
-                        let place = a.change_mix(&n, |m| {
-                            let here = m.tracks.get(row).filter(|s| same(s, &t));
-                            let first = || m.tracks.iter().position(|s| same(s, &t));
-                            let at = here.map(|_| row).or_else(first)?;
-                            shift(&mut m.tracks, at, by)
-                        });
-                        if let Some(row) = place.flatten() {
+                        if a.lib.rows_version() != version {
+                            return;
+                        }
+                        let place = a.change_mix(&n, |m| move_picked(&mut m.tracks, &t, by));
+                        if let Some(at) = place.flatten() {
                             a.open_mixed_playlist(&n);
-                            a.lib.table.select(row)
+                            let row = a.lib.rows.borrow().iter()
+                                .position(|t| t.spot == Some(reorder::Spot::At(at)));
+                            if let Some(row) = row {
+                                a.lib.table.select(row);
+                            }
                         }
                     }),
                 ));
@@ -248,4 +292,71 @@ fn names_and_places() {
     assert_eq!(shift(&mut m.tracks, 2, 1), None);
     let ids: Vec<_> = m.tracks.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, ["b", "a", "c"]);
+}
+
+#[cfg(test)]
+fn mix_with_repeated_songs_and_an_unreadable_entry() -> Vec<SavedTrack> {
+    let first = Track { service: YT, id: "one".into(), title: "First copy".into(), ..Track::empty() };
+    let other = Track { id: "two".into(), title: "Another song".into(), ..first.clone() };
+    let last = Track { title: "Last copy".into(), ..first.clone() };
+    let invalid = Track { service: NAMES.len(), ..Track::empty() };
+    [invalid, first, other, last]
+        .iter()
+        .map(SavedTrack::from_track)
+        .collect()
+}
+
+#[test]
+fn removing_a_picked_occurrence_keeps_the_other_copies() {
+    let mut saved = mix_with_repeated_songs_and_an_unreadable_entry();
+    let mut displayed = mixed_rows(&saved);
+    assert_eq!(displayed.len(), 3);
+    displayed.reverse();
+    remove_picked(&mut saved, &displayed[..1]);
+    let titles: Vec<_> = saved.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["", "First copy", "Another song"]);
+    remove_picked(&mut saved, &displayed[1..]);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].service, NAMES.len());
+}
+
+#[test]
+fn moving_a_picked_occurrence_keeps_the_other_copies_in_place() {
+    let mut saved = mix_with_repeated_songs_and_an_unreadable_entry();
+    let displayed = mixed_rows(&saved);
+    let picked = displayed.last().unwrap();
+    assert_eq!(move_picked(&mut saved, picked, -1), Some(2));
+    let titles: Vec<_> = mixed_rows(&saved).into_iter().map(|t| t.title).collect();
+    assert_eq!(titles, ["First copy", "Last copy", "Another song"]);
+    assert_eq!(move_picked(&mut saved, picked, -1), None);
+}
+
+#[test]
+fn saving_up_next_preserves_the_shown_order_and_repeated_songs() {
+    let song = |title: &str| Track { title: title.into(), ..Track::empty() };
+    let queued = Track { service: YT, id: "queued".into(), ..song("Queued") };
+    let mut q = Queue::default();
+    assert!(q.upcoming_tracks().next().is_none());
+    q.replace(vec![song("Current"), song("Earlier"), song("Later")]);
+    q.toggle_shuffle();
+    q.play_next(vec![queued.clone(), queued]);
+    let later = q.upcoming_tracks().position(|t| t.title == "Later").unwrap();
+    q.move_next(later, 2);
+
+    let songs: Vec<_> = q.upcoming_tracks().cloned().collect();
+    assert_eq!(q.current().unwrap().title, "Current");
+    assert!(q.advance(false, true));
+    assert_eq!(q.current().unwrap().title, "Queued");
+    assert_eq!(q.upcoming_tracks().count(), 3);
+
+    let saved = MixedPlaylist {
+        name: "For later".into(),
+        tracks: songs.iter().map(SavedTrack::from_track).collect(),
+    };
+    let restored: MixedPlaylist =
+        serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+    let tracks: Vec<_> = restored.tracks.iter().map(|t| t.to_track().unwrap()).collect();
+    let titles: Vec<_> = tracks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["Queued", "Queued", "Later", "Earlier"]);
+    assert_eq!((tracks[0].service, tracks[0].id.as_str()), (YT, "queued"));
 }

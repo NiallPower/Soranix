@@ -4,6 +4,7 @@ pub(super) mod colors;
 mod export;
 mod frame;
 mod gif;
+mod ground;
 mod js;
 mod look;
 mod parts;
@@ -432,7 +433,7 @@ impl SkinPalette {
 /// gets it from its playlist.
 fn dress(bytes: &[u8], framed: bool) -> Result<Sheets, String> {
     let (mut own, modern) = read::read_any(bytes, classic_file(), false)?;
-    let mut look = Look::of(&own, framed);
+    let mut look = Look::of(&own, framed, matches!(modern, read::Modern::No));
     let modern = match modern {
         read::Modern::No => None,
         read::Modern::Wal(_, worn) | read::Modern::Wmz(_, worn) => {
@@ -1120,8 +1121,8 @@ fn embedded_skins_have_a_face_clock_and_controls() {
     }
 }
 
-#[test]
-fn wal_without_a_usable_frame_gets_legible_playlist_and_library_chrome() {
+#[cfg(test)]
+fn wal_fixture() -> Vec<u8> {
     use std::io::{Cursor, Write};
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("skin.xml", zip::write::SimpleFileOptions::default()).unwrap();
@@ -1130,8 +1131,20 @@ fn wal_without_a_usable_frame_gets_legible_playlist_and_library_chrome() {
         <groupdef id="wasabi.standardframe.nostatusbar"/>
         <container id="main"><layout id="normal" w="275" h="116"/></container>
     </WasabiXML>"#).unwrap();
-    let bytes = zip.finish().unwrap().into_inner();
-    let art = dress(&bytes, true).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+#[cfg(test)]
+pub(super) fn modern_frame_fixtures() -> [(&'static str, Sheets); 2] {
+    [
+        ("wal", dress(&wal_fixture(), true).unwrap()),
+        ("wmz", dress(&wmz_fixture("4660a5"), true).unwrap()),
+    ]
+}
+
+#[test]
+fn wal_without_a_usable_frame_gets_legible_playlist_and_library_chrome() {
+    let art = dress(&wal_fixture(), true).unwrap();
     assert!(matches!(*art.modern.borrow(), Some(Modern::Wal(_))));
     assert!(art.look.generated_frame);
     let list = &art["pledit"].pic;

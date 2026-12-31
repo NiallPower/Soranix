@@ -36,6 +36,29 @@ fn show_again(w: &gtk::Window) {
     w.set_skip_taskbar_hint(true);
     quietly(w, || w.show());
 }
+/// Whether the desktop ignored the wish to minimize. `away`: the other windows are still hidden
+/// for it. Wayland never tells that a window is minimized, only that it lost the focus.
+fn not_minimized(away: bool, minimized: bool, focused: bool) -> bool {
+    away && !minimized && focused
+}
+#[test]
+fn the_windows_come_back_only_where_the_desktop_does_not_minimize() {
+    assert!(not_minimized(true, false, true));
+    for (away, minimized, focused) in [
+        // Windows and X11 say that it is minimized, some before the focus is gone.
+        (true, true, false),
+        (true, true, true),
+        // Wayland takes the focus away and says no more.
+        (true, false, false),
+        // It is back already, or in the tray.
+        (false, false, true),
+        (false, false, false),
+        (false, true, true),
+        (false, true, false),
+    ] {
+        assert!(!not_minimized(away, minimized, focused), "{away} {minimized} {focused}");
+    }
+}
 impl App {
     fn raise_group(&self) {
         if self.group.background.get()
@@ -87,12 +110,26 @@ impl App {
         }
         self.group.parking.set(false);
     }
-    pub(super) fn minimize_group(&self) {
+    pub(super) fn minimize_group(self: &Rc<Self>) {
         if self.group.visible.borrow().is_some() {
             return;
         }
         self.park_panels();
-        self.windows[0].iconify()
+        self.windows[0].iconify();
+        // Some desktops don't minimize windows. Only the player would be left then, much like in
+        // mini mode, and the button would do nothing from then on.
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(500), move || {
+            let Some(a) = weak.upgrade() else { return };
+            let main = &a.windows[0];
+            let away = a.group.visible.borrow().is_some() && !a.group.background.get();
+            let small = main.window().is_some_and(|w| w.state().contains(WindowState::ICONIFIED));
+            if not_minimized(away, small, main.is_active()) {
+                a.restore_panels();
+                a.raise_group();
+                a.flash("THIS DESKTOP DOESN'T MINIMIZE WINDOWS", 4000)
+            }
+        });
     }
     pub(super) fn background(&self) {
         self.group.background.set(true);

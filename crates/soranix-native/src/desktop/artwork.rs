@@ -159,6 +159,10 @@ async fn lookup(client: &reqwest::Client, source: Catalog, t: &Track) -> Option<
     Some(bytes)
 }
 
+fn can_use_fallback_cover(now: &now::Now, cover_key: &str) -> bool {
+    now.cover_of.borrow().0 == cover_key && now.picture.borrow().is_none()
+}
+
 impl App {
     pub(super) fn missing_cover(self: &Rc<Self>, t: Track) {
         if !self.windows[6].is_visible()
@@ -172,6 +176,7 @@ impl App {
             return;
         }
         let id = self.play_id.get();
+        let cover_key = self.now.cover_of.borrow().0.clone();
         let weak = Rc::downgrade(self);
         self.services.task(
             async move {
@@ -185,13 +190,28 @@ impl App {
             },
             move |bytes| {
                 if let Some(app) = weak.upgrade() {
-                    if app.play_id.get() == id && app.now.picture.borrow().is_none() {
+                    if app.play_id.get() == id && can_use_fallback_cover(&app.now, &cover_key) {
                         app.set_cover(bytes);
                     }
                 }
             },
         );
     }
+}
+
+#[test]
+fn fallback_artwork_cannot_fill_a_different_cover_request() {
+    let now = now::Now::default();
+    now.cover_of.replace(("12 7 first".into(), true));
+    let requested = now.cover_of.borrow().0.clone();
+    assert!(can_use_fallback_cover(&now, &requested));
+
+    // The resolver can switch versions while the play ID stays the same.
+    now.cover_of.replace(("12 7 replacement".into(), false));
+    assert!(!can_use_fallback_cover(&now, &requested));
+    now.cover_of.borrow_mut().1 = true;
+    assert!(!can_use_fallback_cover(&now, &requested));
+    assert!(can_use_fallback_cover(&now, "12 7 replacement"));
 }
 
 #[test]

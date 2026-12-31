@@ -3,7 +3,7 @@
 //! the same song there, songs of one's own server (Navidrome, Plex, Jellyfin) as they are.
 //! SoundCloud's rules for apps don't allow downloading, so its songs are left out.
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::task::AbortHandle;
 mod get;
 use get::{on_server, Step, Tools};
@@ -33,13 +33,20 @@ enum State {
     Next,
     Find,
     Doing(Step),
-    Saved(String),
+    Saved(String, PathBuf),
     There,
     NotFound,
     Failed(String),
     Stopped,
 }
 impl State {
+    fn saved_in(&self, dir: &Path) -> Option<&Path> {
+        match self {
+            State::Saved(_, file) if file.parent() == Some(dir) && file.is_file() => Some(file),
+            _ => None,
+        }
+    }
+
     fn says(&self) -> (String, &'static str) {
         let text = |s: &str| s.to_owned();
         match self {
@@ -49,8 +56,8 @@ impl State {
             State::Doing(Step::Load(n)) => (format!("{n}%"), YELLOW),
             State::Doing(Step::Slow) => (text("YouTube asked to slow down"), GREY),
             State::Doing(Step::Tags) => (text("tagging..."), YELLOW),
-            State::Saved(note) if note.is_empty() => (text("saved"), GREEN),
-            State::Saved(note) => (format!("saved ({note})"), GREEN),
+            State::Saved(note, _) if note.is_empty() => (text("saved"), GREEN),
+            State::Saved(note, _) => (format!("saved ({note})"), GREEN),
             State::There => (text("already there"), GREEN),
             State::NotFound => (text("not on YouTube Music"), RED),
             State::Failed(why) => (format!("failed: {why}"), RED),
@@ -100,18 +107,88 @@ fn playlist(songs: &[(&Track, PathBuf)]) -> String {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if seen.insert(name.clone()) {
             let label = t.label().replace(['\r', '\n'], " ");
-            out += &format!("#EXTINF:{},{label}\n{name}\n", t.dur / 1000)
+            // A filename starting with # would otherwise be read as a comment.
+            let dot = if name.starts_with('#') { "./" } else { "" };
+            out += &format!("#EXTINF:{},{label}\n{dot}{name}\n", t.dur / 1000)
         }
     }
     out
 }
 /// The file of a song that is in the folder, of whatever kind.
 fn there(dir: &Path, t: &Track) -> Option<PathBuf> {
+    use soranix_core::local_tags::{PLAYABLE_EXT, UNSUPPORTED_EXT};
+
     let name = get::name_of(t);
-    ["m4a", "mp3", "flac", "wav", "aiff", "aif", "ogg", "opus"]
-        .iter()
-        .map(|kind| dir.join(format!("{name}.{kind}")))
+    let usual = [".m4a", ".mp3", ".flac", ".wav", ".aiff", ".aif", ".ogg", ".opus"];
+    let other = PLAYABLE_EXT.iter().chain(UNSUPPORTED_EXT).copied().filter(|ext| !usual.contains(ext));
+    usual.into_iter().chain(other)
+        .map(|ext| dir.join(format!("{name}{ext}")))
         .find(|f| f.is_file())
+}
+
+fn playlist_files<'a>(
+    dir: &Path,
+    list: usize,
+    songs: &'a [Song],
+    files: &HashMap<usize, PathBuf>,
+) -> Vec<(&'a Track, PathBuf)> {
+    songs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.list == list && s.on)
+        .filter_map(|(i, s)| {
+            let file = files.get(&i)
+                .cloned()
+                .or_else(|| s.state.saved_in(dir).map(Path::to_path_buf))
+                .or_else(|| there(dir, &s.t));
+            Some((&s.t, file?))
+        })
+        .collect()
+}
+
+fn pending_downloads(dir: &Path, list: usize, songs: &[Song], mp3: bool) -> Vec<usize> {
+    let format = get::extension(mp3);
+    let already_saved = |s: &Song| {
+        s.state.saved_in(dir).is_some_and(|file| {
+            on_server(&s.t) || file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(format))
+        })
+    };
+    songs.iter()
+        .enumerate()
+        .filter(|(_, s)| s.on && s.list == list && !already_saved(s))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// How many ended how, in words.
+fn download_result(songs: &[Song], list: usize) -> String {
+    let n = |f: fn(&State) -> bool| songs.iter().filter(|s| s.on && s.list == list && f(&s.state)).count();
+    let parts = [
+        (n(|s| matches!(s, State::Saved(..))), "saved"),
+        (n(|s| *s == State::There), "already there"),
+        (n(|s| *s == State::NotFound), "not found"),
+        (n(|s| matches!(s, State::Failed(_))), "failed"),
+    ];
+    let parts = parts.iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{n} {what}"));
+    let text = parts.collect::<Vec<_>>().join(", ");
+    if text.is_empty() {
+        return "nothing saved".into();
+    }
+    text
+}
+
+fn add_songs(all: &mut Vec<Song>, lists: &[Option<String>], named: bool, songs: Vec<Track>) {
+    let list = lists.len();
+    // Named lists have their own folders. Loose songs share the downloads folder.
+    let mut seen: HashSet<_> = all.iter()
+        .filter(|s| !named && lists[s.list].is_none())
+        .map(|s| (s.t.service, s.t.id.clone()))
+        .collect();
+    for t in songs {
+        if seen.insert((t.service, t.id.clone())) {
+            all.push(Song { t, on: true, state: State::New, list })
+        }
+    }
 }
 
 impl Window {
@@ -149,35 +226,13 @@ impl Window {
             w.set_sensitive(!works)
         }
     }
-    /// How many ended how, in words.
-    fn result(&self, list: usize) -> String {
-        let songs = self.songs.borrow();
-        let n = |f: fn(&State) -> bool| songs.iter().filter(|s| s.list == list && f(&s.state)).count();
-        let parts = [
-            (n(|s| matches!(s, State::Saved(_))), "saved"),
-            (n(|s| *s == State::There), "already there"),
-            (n(|s| *s == State::NotFound), "not found"),
-            (n(|s| matches!(s, State::Failed(_))), "failed"),
-        ];
-        let parts = parts.iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{n} {what}"));
-        let text = parts.collect::<Vec<_>>().join(", ");
-        if text.is_empty() {
-            return "nothing saved".into();
-        }
-        text
-    }
     /// More songs at the end of the list. Returns which list they are, when there are new ones.
     fn add(&self, songs: Vec<Track>, name: Option<String>) -> Option<usize> {
         let list = self.lists.borrow().len();
         let first = self.songs.borrow().len();
         {
             let mut all = self.songs.borrow_mut();
-            for t in songs {
-                let same = |s: &Song| s.t.service == t.service && s.t.id == t.id;
-                if !all.iter().any(same) {
-                    all.push(Song { t, on: true, state: State::New, list })
-                }
-            }
+            add_songs(&mut all, &self.lists.borrow(), name.is_some(), songs);
             for (i, s) in all.iter().enumerate().skip(first) {
                 let row = self.model.append();
                 let (n, name) = (format!("{}.", i + 1), s.t.label());
@@ -248,8 +303,11 @@ impl Window {
             let mut end = String::new();
             while let Some(list) = next {
                 end = match me.whole(&a, list).await {
-                    Ok(()) if me.stop.get() => format!("Stopped: {}.", me.result(list)),
-                    Ok(()) => format!("Finished: {}.", me.result(list)),
+                    Ok(()) => {
+                        let result = download_result(&me.songs.borrow(), list);
+                        let status = if me.stop.get() { "Stopped" } else { "Finished" };
+                        format!("{status}: {result}.")
+                    }
                     Err(e) => e,
                 };
                 next = me.later.borrow_mut().pop_front().filter(|_| !me.stop.get())
@@ -266,16 +324,13 @@ impl Window {
         self.sum()
     }
     async fn whole(self: &Rc<Self>, app: &Rc<App>, list: usize) -> Result<(), String> {
-        let mine: Vec<usize> = {
-            let songs = self.songs.borrow();
-            let mine = songs.iter().enumerate().filter(|(_, s)| s.on && s.list == list);
-            // (what is saved already is not done twice)
-            mine.filter(|(_, s)| !matches!(s.state, State::Saved(_))).map(|(i, _)| i).collect()
-        };
+        let dir = self.dir(app, list);
+        let mp3 = app.cfg.borrow().download_mp3;
+        let mine = pending_downloads(&dir, list, &self.songs.borrow(), mp3);
         for &i in &mine {
             self.set(i, State::Next)
         }
-        let done = self.each(app, list, &mine).await;
+        let done = self.each(app, list, &mine, dir, mp3).await;
         import::write_kept();
         for i in mine {
             let waits = |s: &State| matches!(s, State::Next | State::Find | State::Doing(_));
@@ -286,7 +341,14 @@ impl Window {
         }
         done
     }
-    async fn each(self: &Rc<Self>, app: &Rc<App>, list: usize, mine: &[usize]) -> Result<(), String> {
+    async fn each(
+        self: &Rc<Self>,
+        app: &Rc<App>,
+        list: usize,
+        mine: &[usize],
+        dir: PathBuf,
+        mp3: bool,
+    ) -> Result<(), String> {
         let needs = mine.iter().any(|&i| !on_server(&self.songs.borrow()[i].t));
         if needs && !self.tools.borrow().ready() {
             self.message.set_text("Getting the download tools (once)...");
@@ -295,14 +357,10 @@ impl Window {
                 return Ok(());
             }
         }
-        let dir = self.dir(app, list);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not make the folder: {}", e.kind()))?;
         self.message.set_text(&format!("Downloading to {}", dir.display()));
-        let (mp3, m3u) = {
-            let c = app.cfg.borrow();
-            (c.download_mp3, c.download_m3u)
-        };
+        let m3u = app.cfg.borrow().download_m3u;
         let plan = Arc::new(get::Plan { tools: self.tools.borrow().clone(), dir: dir.clone(), mp3 });
         let files: Rc<RefCell<HashMap<usize, PathBuf>>> = Default::default();
         let next = Rc::new(Cell::new(0));
@@ -316,14 +374,8 @@ impl Window {
         futures_util::future::join_all(workers).await;
         let name = self.lists.borrow()[list].clone();
         if let Some(name) = name.filter(|_| m3u && !self.stop.get()) {
-            let (songs, files) = (self.songs.borrow(), files.borrow());
-            let of = songs.iter().enumerate().filter(|(_, s)| s.list == list);
-            let have: Vec<_> = of
-                .filter_map(|(i, s)| {
-                    let file = files.get(&i).cloned().or_else(|| there(&dir, &s.t));
-                    Some((&s.t, file?))
-                })
-                .collect();
+            let songs = self.songs.borrow();
+            let have = playlist_files(&dir, list, &songs, &files.borrow());
             if !have.is_empty() {
                 let file = dir.join(format!("{}.m3u8", services::file_name(&name)));
                 let _ = std::fs::write(file, playlist(&have));
@@ -340,7 +392,7 @@ impl Window {
     ) -> Option<PathBuf> {
         let song = self.songs.borrow()[i].t.clone();
         // (a song that is there needs nobody to be asked)
-        let kind = if plan.mp3 { "mp3" } else { "m4a" };
+        let kind = get::extension(plan.mp3);
         let file = plan.dir.join(format!("{}.{kind}", get::name_of(&song)));
         if !on_server(&song) && file.is_file() {
             self.set(i, State::There);
@@ -396,7 +448,7 @@ impl Window {
         let _ = hears.await;
         match done? {
             Ok(f) => {
-                self.set(i, if f.new { State::Saved(f.note) } else { State::There });
+                self.set(i, if f.new { State::Saved(f.note, f.file.clone()) } else { State::There });
                 Some(f.file)
             }
             Err(e) => {
@@ -456,14 +508,12 @@ impl App {
         let a = self.clone();
         items.push((label, Box::new(move || a.download_songs(songs.clone(), None))))
     }
-    /// The list that the library shows: all of it, also what was not loaded yet.
+    /// Download the picked songs, the filtered rows, or the whole list.
     pub(super) fn download_view(self: &Rc<Self>) {
         let songs = |rows: Vec<Track>| -> Vec<Track> {
             rows.into_iter().filter(|t| t.kind == "track").collect()
         };
-        // (several picked songs are what is meant; one is only the one that was clicked last)
-        let picked = songs(self.lib.selected());
-        if picked.len() > 1 {
+        if let Some(picked) = self.lib.download_selection() {
             return self.download_songs(picked, None);
         }
         let name = self.lib.heading.text().trim().to_owned();
@@ -841,6 +891,35 @@ mod tests {
         Track { service, id: id.into(), title: id.into(), ..Track::empty() }
     }
     #[test]
+    fn a_download_retry_summary_counts_only_the_ticked_rows() {
+        let rows = [
+            (true, 0, State::There),
+            (false, 0, State::Saved(String::new(), PathBuf::from("other.wav"))),
+            (false, 0, State::Failed("old failure".into())),
+            (true, 1, State::NotFound),
+        ].map(|(on, list, state)| Song { t: Track::empty(), on, list, state });
+        assert_eq!(download_result(&rows, 0), "1 already there");
+        assert_eq!(download_result(&rows, 1), "1 not found");
+        assert_eq!(download_result(&rows, 2), "nothing saved");
+    }
+
+    #[test]
+    fn named_download_batches_keep_their_shared_songs() {
+        let mut rows = Vec::new();
+        let first = song(1, "shared");
+        let other = song(1, "other");
+        add_songs(&mut rows, &[], true, vec![first.clone()]);
+        let lists = [Some("First".into())];
+        add_songs(&mut rows, &lists, true, vec![first.clone(), other, first.clone()]);
+        let lists = [lists[0].clone(), Some("Second".into())];
+        add_songs(&mut rows, &lists, false, vec![first.clone()]);
+        let lists = [lists[0].clone(), lists[1].clone(), None];
+        add_songs(&mut rows, &lists, false, vec![first]);
+
+        let tracks: Vec<_> = rows.iter().map(|s| (s.list, s.t.id.as_str())).collect();
+        assert_eq!(tracks, [(0, "shared"), (1, "shared"), (1, "other"), (2, "shared")]);
+    }
+    #[test]
     fn which_songs_can_be_saved() {
         assert!(can(&song(YT, "dQw4w9WgXcQ")) && can(&song(SP, "4uLU6hMCjMI75M1A2tKUQC")));
         assert!(can(&song(1, "a")) && can(&song(2, "a")) && can(&song(JF, "a")));
@@ -858,5 +937,75 @@ mod tests {
         let b_file = there(dir.path(), &b).unwrap();
         let text = playlist(&[(&b, b_file.clone()), (&a, dir.path().join("a.m4a")), (&b, b_file)]);
         assert_eq!(text, "#EXTM3U\n#EXTINF:0,b\nb.flac\n#EXTINF:0,a\na.m4a\n")
+    }
+    #[test]
+    fn the_playlist_file_keeps_filenames_that_start_with_a_hash() {
+        let track = song(1, "#Title");
+        let name = format!("{}.flac", get::name_of(&track));
+        let text = playlist(&[(&track, PathBuf::from(&name))]);
+        let entries: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(entries, ["./#Title.flac"]);
+    }
+    #[test]
+    fn a_rebuilt_download_playlist_keeps_server_files_in_other_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [Song { t: song(1, "original"), on: true, list: 0, state: State::There }];
+        let file = dir.path().join("original.aac");
+        std::fs::write(&file, "").unwrap();
+        let text = playlist(&playlist_files(dir.path(), 0, &rows, &HashMap::new()));
+        assert_eq!(text, "#EXTM3U\n#EXTINF:0,original\noriginal.aac\n");
+    }
+    #[test]
+    fn a_saved_download_only_counts_in_the_folder_that_has_it() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let file = old.path().join("song.mp3");
+        std::fs::write(&file, []).unwrap();
+        let rows = [Song {
+            t: song(1, "song"),
+            on: true,
+            list: 0,
+            state: State::Saved(String::new(), file.clone()),
+        }];
+        assert!(pending_downloads(old.path(), 0, &rows, true).is_empty());
+        assert_eq!(pending_downloads(new.path(), 0, &rows, true), [0]);
+        std::fs::write(old.path().join("song.m4a"), []).unwrap();
+        let entries = playlist_files(old.path(), 0, &rows, &HashMap::new());
+        assert_eq!(entries[0].1, file);
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(pending_downloads(old.path(), 0, &rows, true), [0]);
+    }
+    #[test]
+    fn changing_the_download_format_retries_only_the_converted_songs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [
+            (YT, "first.m4a"),
+            (SP, "second.mp3"),
+            (JF, "original.flac"),
+        ].map(|(service, name)| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, []).unwrap();
+            Song { t: song(service, name), on: true, list: 0, state: State::Saved(String::new(), file) }
+        });
+        assert_eq!(pending_downloads(dir.path(), 0, &rows, true), [0]);
+        assert_eq!(pending_downloads(dir.path(), 0, &rows, false), [1]);
+    }
+    #[test]
+    fn the_playlist_file_omits_unticked_songs_even_if_they_are_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [
+            ("new", true, 0),
+            ("unticked", false, 0),
+            ("another-list", true, 1),
+            ("existing", true, 0),
+            ("missing", true, 0),
+        ]
+        .map(|(id, on, list)| Song { t: song(1, id), on, list, state: State::New });
+        for name in ["unticked", "another-list", "existing"] {
+            std::fs::write(dir.path().join(format!("{name}.flac")), "").unwrap();
+        }
+        let files = HashMap::from([(0, dir.path().join("new.flac"))]);
+        let text = playlist(&playlist_files(dir.path(), 0, &rows, &files));
+        assert_eq!(text, "#EXTM3U\n#EXTINF:0,new\nnew.flac\n#EXTINF:0,existing\nexisting.flac\n");
     }
 }

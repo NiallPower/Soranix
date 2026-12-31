@@ -1,6 +1,7 @@
 //! How the windows look in a classic skin, at Winamp 2's positions (Electron: the styles in
 //! skin.js, skin-parts.js and skin-windows.js). Sizes are the skin's own pixels.
 use super::{
+    ground::Ground,
     parts::{has_letters, letters_drawn, spell, Tone, STRIPS},
     picture::{round, Rgb},
     windows, *,
@@ -711,21 +712,56 @@ pub fn frame(
 /// A title in the middle of its bar: in gen.bmp's letters, or in Soranix's own.
 fn lettering(p: &Player, g: &Paint, title: &str, w: i32, front: bool) {
     let (c, look) = (g.c, &p.art.look);
+    let ground = look.grounds.as_ref().filter(|_| !p.classic);
+    let ground = ground.map(|all| &all[usize::from(!front)]);
+    // A title drawn in a measured style needs a plate as wide as the letters it actually draws.
+    let styled = look.style.as_ref().filter(|_| !p.classic)
+        .and_then(|s| s.write(title, w - 50, front, ground.is_some()));
+    // (a title in the middle would lose its beginning too)
+    let short = ground.filter(|_| styled.is_none()).map(|_| {
+        let gen = look.letters.as_ref().zip(p.art.get("gen"));
+        windows::shorten(title, w - 36, |t| {
+            let own = gen.and_then(|(l, gen)| windows::clear_title(&gen.pic, l, t, front));
+            match own {
+                Some(own) => own.w,
+                None if t.chars().all(|ch| font::glyph(ch).is_some()) => glyph_width(t),
+                None => Words::new(c, t, 8., true).width.ceil() as i32,
+            }
+        })
+    });
+    let title = short.as_deref().unwrap_or(title);
     let written = look.letters.as_ref().and_then(|l| {
-        let own = windows::title(&p.art.get("gen")?.pic, l, title, front)?;
+        let gen = &p.art.get("gen")?.pic;
+        let own = match ground {
+            Some(_) => windows::clear_title(gen, l, title, front)?,
+            None => windows::title(gen, l, title, front)?,
+        };
         Some((Sheet::new(own), l.same))
     });
     let words = Words::new(c, title, 8., true);
     let pixels = title.chars().all(|ch| font::glyph(ch).is_some());
-    let wide = match &written {
-        Some((s, _)) => s.w,
-        None if pixels => glyph_width(title),
-        None => words.width.ceil() as i32,
+    let wide = match (&written, styled.as_ref().filter(|_| ground.is_some())) {
+        (Some((s, _)), _) => s.w,
+        (_, Some((pic, _))) => pic.w - 6,
+        _ if pixels => glyph_width(title),
+        _ => words.width.ceil() as i32,
     };
     let x = (w - wide) / 2;
     if !look.from_list && !look.generated_frame {
         // The plate under the title, with its two ends.
         let name = |n: &str| if front { n.to_owned() } else { format!("{n}i") };
+        let free = ground.and_then(|_| {
+            let [left, right, plate] = ["gTLE", "gTRE", "gTC"].map(|n| p.art.get(&name(n)));
+            let (left, plate) = (&left?.pic, &plate?.pic);
+            // (its columns from the words on outwards)
+            let mut turned = Pic::new(left.w, left.h);
+            for x in 0..left.w {
+                turned.put(left, left.w - 1 - x, 0, 1, left.h, x, 0)
+            }
+            Some(windows::beside(&turned, plate).max(windows::beside(&right?.pic, plate)))
+        });
+        let free = free.unwrap_or(0).min(((w - wide) / 2 - 28).max(0));
+        let (x, wide) = (x - free, wide + 2 * free);
         let end = ((w - wide) / 2 - 14).clamp(3, 25);
         g.put(&name("gTLE"), 25 - end, 0, end, 14, x - end, 0);
         g.put(&name("gTRE"), 0, 0, end, 14, x + wide, 0);
@@ -743,11 +779,12 @@ fn lettering(p: &Player, g: &Paint, title: &str, w: i32, front: bool) {
         return;
     }
     let tone = &look.titles[!front as usize];
-    // (the frame's corners are 25 wide)
-    let styled = look.style.as_ref().filter(|_| !p.classic);
-    if let Some((pic, above)) = styled.and_then(|s| s.write(title, w - 50, front)) {
-        let (x, y) = ((w - pic.w) / 2, look.style.as_ref().map_or(0, |s| s.top) - above);
-        if let Some(plate) = tone.plate {
+    if let Some((pic, above)) = styled {
+        let top = ground.map_or_else(|| look.style.as_ref().map_or(0, |s| s.top), |g| g.top);
+        let (x, y) = ((w - pic.w) / 2, top - above);
+        if let Some(ground) = ground {
+            under(g, ground, front, (x + 3, pic.w - 6), w)
+        } else if let Some(plate) = tone.plate {
             g.rgb(plate, 1.);
             g.rect(x - 3, 2, pic.w + 6, 10)
         }
@@ -759,14 +796,21 @@ fn lettering(p: &Player, g: &Paint, title: &str, w: i32, front: bool) {
         }
         return;
     }
+    if ground.is_some() && title.is_empty() {
+        return;
+    }
     let Tone { edge, glow, plate, .. } = *tone;
-    if let Some(plate) = plate.filter(|_| look.from_list) {
+    if let Some(ground) = ground {
+        under(g, ground, front, (x, wide), w)
+    } else if let Some(plate) = plate.filter(|_| look.from_list) {
         g.rgb(plate, 1.);
         g.rect(x - 7, 2, wide + 14, 10)
     }
+    // (Soranix's letters are five rows high, from the fifth row on)
+    let down = ground.map_or(0, |g| g.top + (g.high - 5) / 2 - 5) as f64;
     let show = |dx: f64, dy: f64| {
         let _ = c.save();
-        c.translate(dx, dy);
+        c.translate(dx, dy + down);
         if pixels {
             display(c, title, x, 5)
         } else {
@@ -798,6 +842,42 @@ fn lettering(p: &Player, g: &Paint, title: &str, w: i32, front: bool) {
     }
     g.rgb(tone.ink(p.classic), 1.);
     show(0., 0.)
+}
+/// What a title lies on, where the skin has no letters for it: its own title piece made as long as
+/// the words, or calm rows that end softly on both sides.
+fn under(g: &Paint, ground: &Ground, front: bool, (x, wide): (i32, i32), w: i32) {
+    const FREE: i32 = 4;
+    let (from, to) = (x - FREE, x + wide + FREE);
+    let mut veil = ground.veil;
+    if let Some([left, right]) = &ground.ends {
+        // (the frame's corners stay free)
+        if from - left.w >= 13 && to + right.w <= w - 13 {
+            for (y, c) in ground.rows.iter().enumerate() {
+                g.rgb(*c, 1.);
+                g.rect(from, y as i32, to - from, 1)
+            }
+            let [l, r] = if front { ["tL", "tR"] } else { ["tLi", "tRi"] };
+            g.piece(l, from - left.w, 0);
+            g.piece(r, to, 0);
+            return;
+        }
+        veil = 1.
+    }
+    if veil <= 0. {
+        return;
+    }
+    const SOFT: i32 = 5;
+    // (not over the bar's own edge)
+    for y in (ground.top - 1).max(2)..ground.top + ground.high + 1 {
+        let c = ground.rows[y as usize];
+        g.rgb(c, veil);
+        g.rect(from, y, to - from, 1);
+        for i in 1..=SOFT {
+            g.rgb(c, veil * (1. - i as f64 / (SOFT + 1) as f64));
+            g.rect(from - i, y, 1, 1);
+            g.rect(to + i - 1, y, 1, 1)
+        }
+    }
 }
 /// A skin whose display is lit by lamps has them under every window's bar.
 fn lamps(g: &Paint, w: i32, top: i32) {
@@ -954,8 +1034,12 @@ pub fn list_scrollbar(
     on: (i32, i32),
     hold: Hold,
 ) {
+    // (26 pixels wide in Medium: its width says how big the playlist is drawn)
+    let z = if (24..=28).contains(&w) { 1. } else { w as f64 / 26. };
+    let of = |n: i32| (n as f64 / z).round() as i32;
+    let (w, h, on) = (of(w), of(h), (of(on.0), of(on.1)));
     let g = p.paint(c);
-    c.scale(2., 2.);
+    c.scale(2. * z, 2. * z);
     let x = (w / 2 - 8).max(0);
     for y in (0..(h + 1) / 2).step_by(29) {
         g.put("pledit", 36 - x, 42, 8 + x, 29, 0, y)

@@ -168,7 +168,37 @@ impl Now {
     pub fn media(&self) -> bool {
         self.art.get() || self.video.get()
     }
+    fn copyable_cover(&self) -> Option<Pixbuf> {
+        if !self.art.get() || self.video.get() {
+            return None;
+        }
+        self.picture.borrow().clone()
+    }
 }
+
+#[test]
+fn only_a_loaded_cover_in_cover_mode_can_be_copied() {
+    let now = Now::default();
+    now.art.set(true);
+    assert!(now.copyable_cover().is_none());
+
+    let cover = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 80, 60).unwrap();
+    now.picture.replace(Some(cover.clone()));
+    let copy = now.copyable_cover().unwrap();
+    assert_eq!(copy, cover);
+
+    now.art.set(false);
+    assert!(now.copyable_cover().is_none());
+    now.art.set(true);
+    now.video.set(true);
+    assert!(now.copyable_cover().is_none());
+
+    now.video.set(false);
+    now.picture.take();
+    assert!(now.copyable_cover().is_none());
+    assert_eq!((copy.width(), copy.height()), (80, 60));
+}
+
 impl App {
     pub(super) fn build_now(self: &Rc<Self>, f: &gtk::Fixed) {
         let n = &self.now;
@@ -215,6 +245,27 @@ impl App {
                     let _ = c.paint();
                 }
             }
+            glib::Propagation::Stop
+        });
+        self.cover.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
+        let weak = Rc::downgrade(self);
+        self.cover.connect_button_press_event(move |_, event| {
+            if event.button() != 3 || event.event_type() != gtk::gdk::EventType::ButtonPress {
+                return glib::Propagation::Proceed;
+            }
+            let Some(a) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(cover) = a.now.copyable_cover() else {
+                return glib::Propagation::Proceed;
+            };
+            let menu = popup::popup();
+            a.item(&menu, "Copy cover art", move |a| {
+                gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_image(&cover);
+                a.flash("Cover art copied", 1500);
+            });
+            a.translate_menu(&menu);
+            popup::show(menu);
             glib::Propagation::Stop
         });
         put(f, &self.cover, 6, 60, 468, 204);
@@ -476,6 +527,7 @@ impl App {
         let n = self.now.swaps.get() + 1;
         self.now.swaps.set(n);
         let id = self.play_id.get();
+        self.end_blend();
         let to = {
             let mut p = self.p.borrow_mut();
             let (to, len) = p.time();

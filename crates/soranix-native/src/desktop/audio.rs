@@ -1,6 +1,10 @@
 use super::queue::Track;
 use super::scope::Scope;
 use gstreamer::{self as gst, prelude::*, ClockTime, State};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[cfg(all(test, windows))]
 #[path = "audio_perf.rs"]
@@ -116,6 +120,46 @@ fn before_start(pad: &gst::Pad, sound: &gst::BufferRef) -> bool {
 }
 /// The rate of `load_live`.
 pub const LIVE_RATE: i32 = 48000;
+/// The file that follows without a gap.
+#[derive(Default)]
+struct After {
+    next: Option<String>,
+    /// The player has it already, and goes over to it by itself. (Asked for its `uri`, the
+    /// player may still name the one before.)
+    given: Option<String>,
+}
+/// A song that comes in or goes out, by the time in the song itself (nanoseconds): it stands
+/// still in a pause.
+#[derive(Clone, Copy)]
+struct Fade {
+    from: u64,
+    len: u64,
+    out: bool,
+}
+impl Fade {
+    /// The squares of both sides add up to one at any moment: two songs that have nothing to do
+    /// with each other are together as loud as one.
+    fn gain(&self, at: u64) -> f32 {
+        let part = at.saturating_sub(self.from) as f64 / self.len.max(1) as f64;
+        let turn = part.min(1.) * std::f64::consts::FRAC_PI_2;
+        (if self.out { turn.cos() } else { turn.sin() }) as f32
+    }
+    fn run(&self, sound: &mut [f32], channels: usize, rate: u32, at: u64) {
+        if !self.out && at >= self.from + self.len {
+            return;
+        }
+        for (i, frame) in sound.chunks_mut(channels).enumerate() {
+            let gain = self.gain(at + i as u64 * 1_000_000_000 / u64::from(rate));
+            frame.iter_mut().for_each(|s| *s *= gain)
+        }
+    }
+}
+/// The place in the song of a piece of sound.
+fn place(pad: &gst::Pad, buffer: &gst::BufferRef) -> Option<u64> {
+    let event = pad.sticky_event::<gst::event::Segment>(0)?;
+    let times = event.segment().downcast_ref::<ClockTime>()?;
+    times.to_stream_time(buffer.pts()?).map(ClockTime::nseconds)
+}
 pub struct Audio {
     pub wave: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
     scope: std::sync::Arc<std::sync::Mutex<Scope>>,
@@ -135,6 +179,11 @@ pub struct Audio {
     asked: std::cell::Cell<Option<Asked>>,
     /// The output that was picked, or the system's own choice.
     sink: Option<gst::Element>,
+    /// The address of the song that plays: the player may have the next one's already.
+    uri: String,
+    after: std::sync::Arc<std::sync::Mutex<After>>,
+    fade: std::sync::Arc<std::sync::Mutex<Option<Fade>>>,
+    preroll_error: Option<Arc<AtomicBool>>,
     /// The short way to the speakers, while `live`.
     #[cfg(windows)]
     speaker: Option<super::tap::Speaker>,
@@ -143,6 +192,17 @@ pub struct Audio {
 }
 impl Audio {
     pub fn new(test: bool) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with(test, Default::default())
+    }
+    /// One more player, for the song that blends in. It takes this one's place afterwards, so
+    /// Spotify's own player finds its way in at the same spot.
+    pub fn beside(&self) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with(false, self.appsrc.clone())
+    }
+    fn with(
+        test: bool,
+        appsrc: std::sync::Arc<std::sync::Mutex<Option<gst::Element>>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let player = gst::ElementFactory::make("playbin").build()?;
         player.set_property_from_str("flags", "audio+soft-volume+buffering");
         if let Some(bin) = player.downcast_ref::<gst::Bin>() {
@@ -153,7 +213,6 @@ impl Audio {
                 }
             });
         }
-        let appsrc = std::sync::Arc::new(std::sync::Mutex::new(None));
         let appsrc_setup = appsrc.clone();
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let live_setup = live.clone();
@@ -236,6 +295,20 @@ impl Audio {
         let (whole, at_once) = (player.downgrade(), live.clone());
         let goal = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let to = goal.clone();
+        let after = std::sync::Arc::new(std::sync::Mutex::new(After::default()));
+        let (follows, jumped) = (after.clone(), goal.clone());
+        player.connect("about-to-finish", false, move |values| {
+            let mut after = follows.lock().unwrap();
+            if let (Ok(player), Some(next)) = (values[0].get::<gst::Element>(), after.next.take()) {
+                // (the last jump was in this song: the next one is not entered there)
+                jumped.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                player.set_property("uri", &next);
+                after.given = Some(next)
+            }
+            None
+        });
+        let fade = std::sync::Arc::new(std::sync::Mutex::new(None::<Fade>));
+        let fades = fade.clone();
         // (in front of it, as a pad keeps what it was given before a probe has changed it)
         let front = elements[1]
             .static_pad("sink")
@@ -279,12 +352,16 @@ impl Audio {
                     }
                 }
             }
+            let at = place(pad, buffer);
+            let fade = fades.lock().ok().and_then(|f| *f);
+            if let (Some(fade), Some(at)) = (fade, at) {
+                if let Ok(mut map) = buffer.make_mut().map_writable() {
+                    if let (&mut [], sound, &mut []) = bytes_as_samples(&mut map) {
+                        fade.run(sound, channels, rate, at)
+                    }
+                }
+            }
             if let (Ok(map), Ok(mut scope)) = (buffer.map_readable(), seen.lock()) {
-                let at = buffer.pts().and_then(|at| {
-                    let event = pad.sticky_event::<gst::event::Segment>(0)?;
-                    let times = event.segment().downcast_ref::<ClockTime>()?;
-                    times.to_stream_time(at)
-                });
                 let one = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
                 let mix = |f: &[u8]| {
                     let sum: f32 = f.chunks_exact(4).map(one).sum();
@@ -292,7 +369,7 @@ impl Audio {
                     if v.is_finite() { v.clamp(-1., 1.) } else { 0. }
                 };
                 let sound = map.chunks_exact(4 * channels).map(mix);
-                scope.push(at.map(|at| at.nseconds()), rate, sound)
+                scope.push(at, rate, sound)
             }
             if let (Ok(map), Ok(mut target)) = (buffer.map_readable(), samples.try_lock()) {
                 target.clear();
@@ -318,16 +395,116 @@ impl Audio {
             moved: Default::default(),
             asked: Default::default(),
             sink: None,
+            uri: String::new(),
+            after,
+            fade,
+            preroll_error: None,
             #[cfg(windows)]
             speaker: None,
             tone,
         })
     }
+    /// The file that follows this one without a gap, or none.
+    pub fn follow_with(&self, next: Option<&str>) {
+        let mut after = self.after.lock().unwrap();
+        if after.given.is_none() && after.next.as_deref() != next {
+            after.next = next.map(Into::into)
+        }
+    }
+    /// The file that the player goes over to by itself, once it has it.
+    pub fn given(&self) -> Option<String> {
+        self.after.lock().unwrap().given.clone()
+    }
+    /// It plays now.
+    pub fn went_over(&mut self) {
+        if let Some(uri) = self.given() {
+            *self.after.lock().unwrap() = After::default();
+            self.uri = uri;
+            self.jump.take();
+            self.asked.take();
+        }
+    }
+    /// The player forgets the next file again. Only while it is stopped.
+    fn take_back(&self) {
+        let mut after = self.after.lock().unwrap();
+        if std::mem::take(&mut *after).given.is_some() {
+            self.player.set_property("uri", &self.uri)
+        }
+    }
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+    /// Loads a song silently, to begin with the next `set`. `fade`: how long it comes in.
+    pub fn get_ready(&mut self, uri: &str, fade: u64) -> Result<(), gst::StateChangeError> {
+        self.set(State::Null)?;
+        if let Some(bus) = self.player.bus() {
+            // A read error can arrive after the transition to Paused succeeded.
+            let failed = Arc::new(AtomicBool::new(false));
+            self.preroll_error = Some(failed.clone());
+            bus.set_sync_handler(move |_, msg| {
+                if msg.type_() == gst::MessageType::Error {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                gst::BusSyncReply::Pass
+            });
+        }
+        self.patient();
+        self.address(uri);
+        self.fade_in(fade);
+        self.set(State::Paused)
+    }
+    /// Starts the prepared player and hands error handling back to the main bus watch.
+    pub fn play_prerolled(&mut self) -> Result<(), gst::StateChangeError> {
+        if self.failed() {
+            return Err(gst::StateChangeError);
+        }
+        self.set(State::Playing)?;
+        if self.failed() {
+            return Err(gst::StateChangeError);
+        }
+        if self.preroll_error.take().is_some() {
+            if let Some(bus) = self.player.bus() {
+                bus.unset_sync_handler();
+            }
+        }
+        Ok(())
+    }
+    pub fn fade_in(&self, len: u64) {
+        *self.fade.lock().unwrap() = Some(Fade { from: 0, len, out: false })
+    }
+    pub fn fade_out(&self, from: u64, len: u64) {
+        *self.fade.lock().unwrap() = Some(Fade { from, len, out: true })
+    }
+    pub fn no_fade(&self) {
+        *self.fade.lock().unwrap() = None
+    }
+    /// Nothing more is heard of a song that goes out. (It has no other listener on its bus.)
+    pub fn faded(&self, incoming_played: u64) -> bool {
+        let fade = *self.fade.lock().unwrap();
+        let ends = [gst::MessageType::Eos, gst::MessageType::Error];
+        // A stream can stop delivering samples without posting an error. Once the incoming
+        // fade has played out, that stalled stream must give up its slot.
+        fade.is_none_or(|f| f.out && (incoming_played >= f.len || self.time().0 >= f.from + f.len))
+            || self.player.bus().is_none_or(|b| b.pop_filtered(&ends).is_some())
+    }
+    /// The song that was got ready can't be played.
+    pub fn failed(&self) -> bool {
+        self.preroll_error.as_ref().is_some_and(|err| err.load(Ordering::Relaxed))
+            || self.player.state(ClockTime::ZERO).0.is_err()
+    }
+    fn address(&mut self, uri: &str) {
+        self.uri = uri.into();
+        self.player.set_property("uri", uri)
+    }
     pub fn set(&mut self, state: State) -> Result<(), gst::StateChangeError> {
         if state == State::Null {
             self.jump.take();
             self.goal.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-            let old = self.appsrc.lock().unwrap().take();
+            *self.after.lock().unwrap() = After::default();
+            self.no_fade();
+            // (a song that blends out must not take the sound of Spotify's player along)
+            let own = self.uri.starts_with("appsrc");
+            let old = if own { self.appsrc.lock().unwrap().take() } else { None };
             if let Some(src) = old {
                 let _ = src.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
             }
@@ -345,7 +522,7 @@ impl Audio {
     pub fn load(&mut self, track: &Track) -> Result<(), gst::StateChangeError> {
         self.set(State::Null)?;
         self.patient();
-        self.player.set_property("uri", track.uri.as_str());
+        self.address(track.uri.as_str());
         self.set(State::Playing)
     }
     pub fn play_state(&mut self, state: State) -> Result<(), gst::StateChangeError> {
@@ -363,7 +540,7 @@ impl Audio {
         let state = self.state;
         self.set(State::Null)?;
         self.patient();
-        self.player.set_property("uri", uri);
+        self.address(uri);
         self.player.set_state(State::Paused)?;
         self.replacing.set(true);
         self.jump
@@ -409,6 +586,15 @@ impl Audio {
             self.player.query_duration::<ClockTime>().map(ClockTime::nseconds),
         )
     }
+    /// The transition scheduler waits for a replacement to finish its seek and resume.
+    pub(super) fn transition_time(&self) -> Option<(u64, u64)> {
+        if self.replacing.get() {
+            return None;
+        }
+        // The display can show a seek target before the player has reached it.
+        let (at, len) = self.confirmed_time();
+        at.zip(len)
+    }
     /// Seek while paused so the replacement cannot play its first buffers.
     pub fn seek_replacement(&self, to: u64) -> bool {
         // Fresh preroll can start at zero without a range request. A prior seek may have moved it.
@@ -443,7 +629,7 @@ impl Audio {
         self.set(State::Null)?;
         self.patient();
         *self.appsrc.lock().unwrap() = None;
-        self.player.set_property("uri", "appsrc://");
+        self.address("appsrc://");
         self.set(State::Playing)?;
         Ok(self.appsrc.clone())
     }
@@ -492,7 +678,7 @@ impl Audio {
         self.live.store(true, std::sync::atomic::Ordering::Relaxed);
         self.player.set_property("audio-sink", out);
         *self.appsrc.lock().unwrap() = None;
-        self.player.set_property("uri", "appsrc://");
+        self.address("appsrc://");
         self.set(State::Playing)?;
         Ok(())
     }
@@ -518,6 +704,7 @@ impl Audio {
             None
         };
         let _ = self.player.set_state(State::Null);
+        self.take_back();
         self.choose_sink(sink);
         // The song/video swap still has to seek before resuming on this output.
         let _ = self.player.set_state(if replacing { State::Paused } else { state });
@@ -633,6 +820,14 @@ impl Audio {
         self.asked.take();
         let len = self.time().1;
         let to = (len as f64 * f.clamp(0., 1.)) as u64;
+        if self.given().is_some() {
+            // The player has let go of this file already: open it once more.
+            let _ = self.player.set_state(State::Null);
+            self.take_back();
+            let _ = self.player.set_state(State::Paused);
+            let _ = self.player.state(ClockTime::from_seconds(3));
+            let _ = self.player.set_state(self.state);
+        }
         if len > 1 {
             self.goal.store(to, std::sync::atomic::Ordering::Relaxed)
         }
@@ -804,14 +999,19 @@ fn pcm_appsrc_playback_with_silent_sink() {
 }
 
 #[cfg(test)]
-fn signal_file(secs: u32, sample: impl Fn(usize) -> i16) -> tempfile::NamedTempFile {
+pub(super) fn signal_file(secs: u32, sample: impl Fn(usize) -> i16) -> tempfile::NamedTempFile {
+    signal_file_at(8000, secs, sample)
+}
+/// One channel of 16-bit sound.
+#[cfg(test)]
+fn signal_file_at(rate: u32, secs: u32, sample: impl Fn(usize) -> i16) -> tempfile::NamedTempFile {
     use std::io::Write;
     let mut file = tempfile::Builder::new().suffix(".wav").tempfile().unwrap();
-    let size = secs * 16000;
+    let size = secs * rate * 2;
     file.write_all(b"RIFF").unwrap();
     file.write_all(&(size + 36).to_le_bytes()).unwrap();
     file.write_all(b"WAVEfmt ").unwrap();
-    for n in [16u32, 0x10001, 8000, 16000, 0x100002] {
+    for n in [16u32, 0x10001, rate, rate * 2, 0x100002] {
         file.write_all(&n.to_le_bytes()).unwrap();
     }
     file.write_all(b"data").unwrap();
@@ -1070,6 +1270,254 @@ fn equalizer_uses_renegotiated_caps_in_the_audio_pad() {
         let range = if rate == 16000 { 0.018..0.022 } else { 0.032..0.045 };
         assert!(range.contains(&peak), "{rate} Hz: {peak}");
     }
+}
+
+/// Low rates have no room for the highest bands. The music is heard all the same.
+#[test]
+fn songs_of_every_rate_are_heard_through_the_equalizer() {
+    use std::time::Duration;
+    gst::init().unwrap();
+    for rate in [8000u32, 16000, 22050, 44100] {
+        let tone = |i: usize| ((std::f64::consts::TAU * 1000. * i as f64 / rate as f64).sin() * 1000.) as i16;
+        let file = signal_file_at(rate, 1, tone);
+        for db in [12., -12.] {
+            let mut a = Audio::new(true).unwrap();
+            let heard = silent_output(&mut a, true);
+            *a.tone.lock().unwrap() = super::equalizer::Tone {
+                on: true,
+                gains: std::array::from_fn(|i| if i == 0 { 0. } else { db }),
+                ..Default::default()
+            };
+            a.load(&Track::file(file.path()).unwrap()).unwrap();
+            let (mut top, mut count) = (0f32, 0);
+            // (the first tenth of a second is the filters' own beginning)
+            while count < rate as usize / 2 {
+                let (at, samples) = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(samples.iter().all(|v| v.is_finite()), "{rate} Hz, {db} dB");
+                if at >= 100_000_000 {
+                    top = samples.iter().fold(top, |t, v| t.max(v.abs()));
+                    count += samples.len()
+                }
+            }
+            let got = 20. * (f64::from(top) * 32768. / 1000.).log10();
+            assert!((got - db).abs() < 1., "{rate} Hz: slider {db} dB, sound {got:.1} dB");
+        }
+    }
+}
+
+/// The next file begins where this one ends, to the sample, also after a jump in this one.
+#[test]
+fn files_follow_each_other_without_a_gap() {
+    use std::time::Duration;
+    gst::init().unwrap();
+    // No sample of these is zero, and each file has a loudness of its own.
+    let files = [signal_file(3, |_| 8192), signal_file(2, |_| -16384)];
+    let [first, second] = files.each_ref().map(|f| Track::file(f.path()).unwrap());
+    for jump in [false, true] {
+        let mut a = Audio::new(true).unwrap();
+        let played = silent_output(&mut a, true);
+        a.load(&first).unwrap();
+        a.follow_with(Some(second.uri.as_str()));
+        if jump {
+            a.player.state(ClockTime::from_seconds(5)).0.unwrap();
+            assert!(a.seek(0.5));
+        }
+        let (mut old, mut new) = (0, 0);
+        let mut last = 0;
+        while new < 8000 {
+            let (at, sound) = played.recv_timeout(Duration::from_secs(5)).unwrap();
+            for s in sound {
+                if (s - 0.25).abs() < 0.001 {
+                    assert_eq!(new, 0, "the first file again");
+                    old += 1;
+                } else {
+                    assert!((s + 0.5).abs() < 0.001, "a gap: {s} after {old} and {new}");
+                    if new == 0 {
+                        last = at
+                    }
+                    new += 1;
+                }
+            }
+        }
+        assert_eq!(last, 0, "the beginning of the next file is missing");
+        assert!(if jump { old >= 11_000 } else { old == 24_000 }, "{old}");
+        assert_eq!(a.given().as_deref(), Some(second.uri.as_str()));
+        a.went_over();
+        assert_eq!((a.given(), a.uri()), (None, second.uri.as_str()));
+        assert_eq!(a.time().1, 2_000_000_000);
+    }
+}
+/// A jump back in the last moment stays in the song, though the player has the next one already.
+#[test]
+fn a_jump_back_after_the_next_file_was_given_stays_in_the_song() {
+    use std::time::Duration;
+    gst::init().unwrap();
+    let files = [signal_file(3, |_| 8192), signal_file(2, |_| -16384)];
+    let [first, second] = files.each_ref().map(|f| Track::file(f.path()).unwrap());
+    let mut a = Audio::new(true).unwrap();
+    let played = silent_output(&mut a, true);
+    a.load(&first).unwrap();
+    a.follow_with(Some(second.uri.as_str()));
+    let begun = std::time::Instant::now();
+    while a.given().is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        let _ = played.recv_timeout(Duration::from_millis(5));
+    }
+    assert!(a.seek(1. / 3.));
+    assert!(a.given().is_none() && a.uri() == first.uri.as_str());
+    let begun = std::time::Instant::now();
+    let mut heard = 0;
+    while heard < 8000 {
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        let Ok((at, sound)) = played.recv_timeout(Duration::from_secs(5)) else { continue };
+        // (what was on its way before the jump doesn't count)
+        if at < 1_000_000_000 || heard == 0 && at > 1_100_000_000 {
+            continue;
+        }
+        assert!(sound.iter().all(|s| (s - 0.25).abs() < 0.001));
+        heard += sound.len()
+    }
+}
+/// Both sides of a blend, piece by piece as they are played: the power stays, and never are both
+/// at full loudness.
+#[test]
+fn a_blend_is_as_loud_as_one_song() {
+    let (rate, len) = (8000u32, 2_000_000_000u64);
+    let (out, into) = (Fade { from: 5_000_000_000, len, out: true }, Fade { from: 0, len, out: false });
+    let tone = |hz: f64, i: usize| ((std::f64::consts::TAU * hz * i as f64 / 8000.).sin() * 0.5) as f32;
+    let whole = 0.125f32;
+    for piece in 0..30usize {
+        let at = piece as u64 * 100_000_000;
+        let mut old: Vec<f32> = (0..800).map(|i| tone(440., i + piece * 800)).collect();
+        let mut new: Vec<f32> = (0..800).map(|i| tone(620., i + piece * 800)).collect();
+        out.run(&mut old, 1, rate, out.from + at);
+        into.run(&mut new, 1, rate, at);
+        let power = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32;
+        let both: Vec<f32> = old.iter().zip(&new).map(|(a, b)| a + b).collect();
+        let db = 10. * (power(&both) / whole).log10();
+        assert!(db.abs() < 1., "{piece}: {db} dB");
+        assert!(out.gain(out.from + at).min(into.gain(at)) < 0.72, "{piece}");
+        if at >= len {
+            assert!(old.iter().all(|v| v.abs() < 1e-6), "the old song is over");
+        }
+    }
+    // Before it goes out a song is whole, and both channels of a frame are alike.
+    let mut pair = [0.5f32; 8];
+    out.run(&mut pair, 2, rate, 0);
+    assert_eq!(pair, [0.5; 8]);
+    into.run(&mut pair, 2, rate, len / 2);
+    assert!(pair.chunks(2).all(|f| f[0] == f[1] && (f[0] - 0.3536).abs() < 0.001));
+}
+/// Two players as `App::blend_begin` uses them: a pause holds both, and dropping the old one
+/// leaves only the new song, at its full loudness.
+#[test]
+fn a_blend_can_be_paused_and_ended_at_any_moment() {
+    use std::time::Duration;
+    gst::init().unwrap();
+    let files = [signal_file(6, |_| 8192), signal_file(6, |_| 16384)];
+    let [first, second] = files.each_ref().map(|f| Track::file(f.path()).unwrap());
+    let blend = 2_000_000_000;
+    let mut old = Audio::new(true).unwrap();
+    let old_played = silent_output(&mut old, true);
+    old.load(&first).unwrap();
+    let mut new = old.beside().unwrap();
+    let new_played = silent_output(&mut new, true);
+    new.get_ready(second.uri.as_str(), blend).unwrap();
+    new.player.state(ClockTime::from_seconds(5)).0.unwrap();
+    assert!(new.prerolled() && !new.failed());
+    assert!(new_played.try_recv().is_err(), "it waits in silence");
+    // It comes in from nothing, as the old one goes out.
+    while old.time().0 < 300_000_000 {
+        while old_played.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    let from = old.time().0 + 150_000_000;
+    old.fade_out(from, blend);
+    new.play_prerolled().unwrap();
+    // How loud each is heard at its place, from 0 to 1.
+    let mut heard = [vec![], vec![]];
+    let begun = std::time::Instant::now();
+    while begun.elapsed() < Duration::from_millis(900) {
+        for (heard, (played, full)) in heard.iter_mut().zip([(&old_played, 0.25), (&new_played, 0.5)]) {
+            while let Ok((at, sound)) = played.try_recv() {
+                heard.push((at, sound[0] / full))
+            }
+        }
+        std::thread::sleep(Duration::from_millis(3))
+    }
+    let (out, into) = (Fade { from, len: blend, out: true }, Fade { from: 0, len: blend, out: false });
+    for (fade, heard) in [(out, &heard[0]), (into, &heard[1])] {
+        assert!(heard.last().unwrap().0 > fade.from + 400_000_000);
+        for (at, loud) in heard {
+            assert!((loud - fade.gain(*at)).abs() < 0.01, "at {at}: {loud}");
+        }
+    }
+    assert!(!old.faded(new.time().0));
+    // A pause holds both.
+    for p in [&mut old, &mut new] {
+        p.set(State::Paused).unwrap();
+        p.player.state(ClockTime::from_seconds(5)).0.unwrap();
+    }
+    let stands = [old.time().0, new.time().0];
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!([old.time().0, new.time().0], stands);
+    assert!(!old.faded(new.time().0));
+    // Skip, stop or a jump: the old one is gone at once, and the new one is whole.
+    let gone = old.player.clone();
+    drop(old);
+    assert_eq!(gone.current_state(), State::Null);
+    while old_played.try_recv().is_ok() {}
+    new.no_fade();
+    new.set(State::Playing).unwrap();
+    assert!(new.seek(0.5));
+    let begun = std::time::Instant::now();
+    loop {
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        let (at, sound) = new_played.recv_timeout(Duration::from_secs(5)).unwrap();
+        if at >= 3_000_000_000 {
+            assert!((sound[0] - 0.5).abs() < 0.001);
+            break;
+        }
+    }
+    assert!(old_played.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn a_bus_error_after_preroll_rejects_the_prepared_player() {
+    gst::init().unwrap();
+    let file = signal_file(3, |_| 8192);
+    let track = Track::file(file.path()).unwrap();
+    let mut next = Audio::new(true).unwrap();
+    let _played = silent_output(&mut next, true);
+    next.get_ready(track.uri.as_str(), 0).unwrap();
+    next.player.state(ClockTime::from_seconds(5)).0.unwrap();
+    assert!(next.prerolled() && !next.failed());
+
+    let error = gst::message::Error::builder(gst::ResourceError::Read, "test input stopped")
+        .src(&next.player)
+        .build();
+    next.player.post_message(error).unwrap();
+    assert!(next.prerolled(), "the state change itself still reports success");
+    assert!(next.failed(), "the prepared player must not take over");
+    assert!(next.play_prerolled().is_err());
+    assert_eq!(next.state, State::Paused);
+}
+
+#[test]
+fn a_stalled_outgoing_track_is_released_when_the_incoming_fade_ends() {
+    gst::init().unwrap();
+    let file = signal_file(3, |_| 8192);
+    let track = Track::file(file.path()).unwrap();
+    let mut old = Audio::new(true).unwrap();
+    let _played = silent_output(&mut old, true);
+    old.get_ready(track.uri.as_str(), 0).unwrap();
+    old.player.state(ClockTime::from_seconds(5)).0.unwrap();
+    assert!(old.prerolled());
+    // The old pipeline is held at the start while the incoming track's clock advances.
+    let len = 2_000_000_000;
+    old.fade_out(100_000_000, len);
+    assert!(!old.faded(len - 1));
+    assert!(old.faded(len));
 }
 
 // Match the classic analyzer's logarithmic spacing, release and peak hold.
@@ -1659,6 +2107,102 @@ fn cut_off(song: Vec<u8>, keep: usize, told: bool) -> u16 {
     });
     port
 }
+/// A music service whose addresses each give one `part` more of the song and are cut there:
+/// `/0.wav` ends after the first, `/1.wav` after the second...
+#[cfg(test)]
+fn cut_every_part(song: Vec<u8>, part: usize) -> u16 {
+    use std::io::{Read, Write};
+    let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = door.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut guest in door.incoming().flatten() {
+            let mut ask = vec![0; 8192];
+            let n = guest.read(&mut ask).unwrap_or(0);
+            let ask = String::from_utf8_lossy(&ask[..n]).to_lowercase();
+            let nth = ask.split(['/', '.']).nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            let end = (part * (nth + 1)).min(song.len());
+            let from = ask
+                .split("range: bytes=")
+                .nth(1)
+                .and_then(|r| r.split('-').next()?.parse::<usize>().ok())
+                .unwrap_or(0);
+            if from >= end {
+                let _ = guest.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+            let code = if from > 0 { "206 Partial Content" } else { "200 OK" };
+            let head = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                song.len() - from, song.len() - 1, song.len()
+            );
+            let _ = guest.write_all(head.as_bytes());
+            let _ = guest.write_all(&song[from..end]);
+            // Something of it is heard before the connection ends.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let _ = guest.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    port
+}
+/// The way of `App::recover_youtube`, more often than the two tries of a song that never plays.
+#[test]
+fn a_song_whose_every_address_is_cut_goes_on_at_each_place() {
+    use std::time::Duration;
+    gst::init().unwrap();
+    // Every second of the song has a loudness of its own.
+    let song = signal_file(60, |i| (i / 8000 * 500) as i16 + 500);
+    let port = cut_every_part(std::fs::read(song.path()).unwrap(), 2 * 16000);
+    let uri = |n: usize| format!("http://127.0.0.1:{port}/{n}.wav");
+    let mut a = Audio::new(true).unwrap();
+    a.player.set_property_from_str("flags", "audio+soft-volume");
+    a.player.connect("source-setup", false, |v| {
+        let src = v[1].get::<gst::Element>().unwrap();
+        if src.find_property("proxy").is_some() {
+            src.set_property("proxy", Option::<&str>::None);
+        }
+        None
+    });
+    let played = silent_output(&mut a, true);
+    let bus = a.player.bus().unwrap();
+    let mut t = Track::empty();
+    t.uri = uri(0).parse().unwrap();
+    a.load(&t).unwrap();
+    let mut before = 0;
+    for n in 1..=4 {
+        // It plays until the address gives no more.
+        let mut last = 0;
+        let begun = std::time::Instant::now();
+        let ends = [gst::MessageType::Eos, gst::MessageType::Error];
+        loop {
+            let end = bus.timed_pop_filtered(ClockTime::from_mseconds(10), &ends);
+            while let Ok((at, sound)) = played.try_recv() {
+                let want = ((at / 1_000_000_000) as f32 * 500. + 500.) / 32768.;
+                assert!((sound[0] - want).abs() < 0.0001, "another place of the song at {at}");
+                last = at
+            }
+            if end.is_some() {
+                break;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "cut {n} was not told");
+        }
+        assert!(last > before + 500_000_000, "cut {n}: from {before} to {last}");
+        assert_eq!(super::ended_early((last, 60_000_000_000), 60_000), Some(last / 1_000_000));
+        // A new address, silently to the same place, and on.
+        a.wait_for_stream(last, 60_000_000_000);
+        while played.try_recv().is_ok() {}
+        while bus.pop().is_some() {}
+        a.load_at(&uri(n), last, 60_000_000_000).unwrap();
+        a.player.state(ClockTime::from_seconds(5)).0.unwrap();
+        assert!(a.prerolled() && a.seek_replacement(last));
+        a.player.state(ClockTime::from_seconds(5)).0.unwrap();
+        assert!(super::reached_seek(a.confirmed_time().0, last));
+        assert!(played.try_recv().is_err());
+        a.set(State::Playing).unwrap();
+        before = last
+    }
+}
 /// What `App::broke_off` and `App::get_again` build on.
 #[test]
 #[ignore = "needs GLib's schemas (GSETTINGS_SCHEMA_DIR) and three seconds"]
@@ -1707,5 +2251,77 @@ fn how_a_cut_connection_is_told() {
             }
             _ => panic!("expected an error for a short response with Content-Length"),
         }
+    }
+}
+/// 20% has to be as loud for Spotify's own way to the speakers as for a stream or a file.
+/// (a tone too quiet to hear, copied from this program after Windows' mixer)
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "needs a sound output"]
+fn the_same_volume_is_equally_loud_for_every_service() {
+    use super::tap;
+    use std::sync::Mutex;
+    gst::init().unwrap();
+    let dir = std::env::temp_dir().join(format!("soranix-loud-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("tone.wav");
+    let tone = |i: usize| ((i as f64 * std::f64::consts::TAU / 48.).sin() * 0.01) as f32;
+    let line = format!(
+        "audiotestsrc num-buffers=600 freq=1000 volume=0.01 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! wavenc ! filesink location=\"{}\"",
+        wav.to_string_lossy().replace('\\', "/")
+    );
+    let make = gst::parse::launch(&line).unwrap();
+    make.set_state(State::Playing).unwrap();
+    make.bus().unwrap().timed_pop_filtered(ClockTime::from_seconds(20), &[gst::MessageType::Eos]).unwrap();
+    make.set_state(State::Null).unwrap();
+    let heard = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let to = heard.clone();
+    let _tap = tap::listen(std::process::id(), move |s| to.lock().unwrap().extend(s)).unwrap();
+    let level = || {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        heard.lock().unwrap().clear();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let s = heard.lock().unwrap();
+        (s.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / s.len().max(1) as f64).sqrt() * 2f64.sqrt() / 0.01
+    };
+    let mut a = Audio::new(false).unwrap();
+    let mut got = vec![];
+    for v in [1., 0.5, 0.2] {
+        a.volume(v);
+        let mut t = Track::empty();
+        t.uri = url::Url::from_file_path(&wav).unwrap().as_str().parse().unwrap();
+        a.load(&t).unwrap();
+        a.set(State::Playing).unwrap();
+        a.volume(v);
+        let stream = level();
+        a.set(State::Null).unwrap();
+        a.load_live().unwrap();
+        a.volume(v);
+        let (slot, over) = (a.appsrc.clone(), Arc::new(AtomicBool::new(false)));
+        let stop = over.clone();
+        let feed = std::thread::spawn(move || {
+            let (from, mut n) = (std::time::Instant::now(), 0usize);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let until = (from.elapsed().as_secs_f64() * 48000.) as usize;
+                let bytes: Vec<u8> = (n..until).flat_map(|i| [tone(i), tone(i)]).flat_map(f32::to_le_bytes).collect();
+                n = until;
+                let src = slot.lock().unwrap().clone();
+                if let Some(src) = src.filter(|_| !bytes.is_empty()) {
+                    let _ = src.emit_by_name::<gst::FlowReturn>("push-buffer", &[&gst::Buffer::from_mut_slice(bytes)]);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let spotify = level();
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        feed.join().unwrap();
+        a.set(State::Null).unwrap();
+        println!("volume {v}: stream {stream:.4}, Spotify {spotify:.4}");
+        got.push((v, stream, spotify));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for (v, stream, spotify) in got {
+        assert!((stream / v - 1.).abs() < 0.1, "a stream at {v}: {stream}");
+        assert!((spotify / v - 1.).abs() < 0.1, "Spotify at {v}: {spotify}");
     }
 }

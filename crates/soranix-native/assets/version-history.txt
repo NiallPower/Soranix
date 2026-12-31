@@ -1,3 +1,10 @@
+1.0.353 · 2026-12-31
+Blend songs into each other: the next song starts quietly while the last one fades out. Your own music files follow each other without a gap.
+Spotify is as loud as the other services at the same volume.
+Size changes the player, equalizer, playlist and visualizer together, and window titles fit classic skins better.
+Library: filter a list with Ctrl+F, columns stay inside the window, and you can select an album or duplicate songs.
+Songs whose stream breaks off go on at the same place, also on sound devices that run at 16 kHz.
+
 1.0.352 · 2026-12-29
 New playlists on Spotify, YouTube Music and SoundCloud, with your own picture and description. A Discord button shows your friends what you play.
 Customize lyrics: see each theme before you pick it, and choose one of ten animations. The cover and the lyrics are squares, side by side or one above the other.

@@ -18,6 +18,40 @@ const SHOWN: i32 = 150;
 /// Spotify takes 256 KB, written as letters: a third more than the picture itself.
 const MOST: usize = 190_000;
 
+/// Pictures are read beside the window: a large one takes a moment. Only the last one counts,
+/// whichever is done first.
+#[derive(Default)]
+struct Reads(Cell<(u32, bool)>);
+impl Reads {
+    fn begin(&self) -> u32 {
+        let n = self.0.get().0 + 1;
+        self.0.set((n, true));
+        n
+    }
+    /// False: another picture was chosen since.
+    fn done(&self, n: u32) -> bool {
+        let last = self.0.get().0 == n;
+        if last {
+            self.0.set((n, false))
+        }
+        last
+    }
+    fn busy(&self) -> bool {
+        self.0.get().1
+    }
+}
+#[test]
+fn only_the_last_picture_counts_and_is_waited_for() {
+    let reads = Reads::default();
+    assert!(!reads.busy());
+    let (large, small) = (reads.begin(), reads.begin());
+    assert!(reads.done(small) && !reads.busy());
+    assert!(!reads.done(large), "the large one is done later, but was chosen first");
+    let (first, second) = (reads.begin(), reads.begin());
+    assert!(!reads.done(first) && reads.busy(), "the second one is still being read");
+    assert!(reads.done(second) && !reads.busy());
+}
+
 /// The middle of a picture as a square JPEG that every service takes, and as it is shown.
 fn square(file: &Path) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
     use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
@@ -151,11 +185,17 @@ impl App {
         hint.set_justify(gtk::Justification::Center);
         cover.add(&hint);
         let (a, to, b, note) = (Rc::downgrade(self), picked.clone(), cover.downgrade(), says.clone());
+        let reads = Rc::new(Reads::default());
+        let reading = reads.clone();
         let take = Rc::new(move |file: PathBuf| {
             let Some(a) = a.upgrade() else { return };
             let (to, b, note, language) = (to.clone(), b.clone(), note.clone(), a.language());
+            let (reads, mine) = (reading.clone(), reading.begin());
             let job = async move { tokio::task::spawn_blocking(move || square(&file)).await };
             a.services.task(job, move |done| {
+                if !reads.done(mine) {
+                    return;
+                }
                 let Some(b) = b.upgrade() else { return };
                 match done.unwrap_or(Err("Soranix can't read this picture. Use a JPG, PNG or BMP file.")) {
                     Ok((jpeg, shown)) => {
@@ -222,6 +262,10 @@ impl App {
             if name.is_empty() {
                 note.set_text(&popup::tr(a.language(), "Give the playlist a name"));
                 return name_box.grab_focus();
+            }
+            if reads.busy() {
+                // (else the playlist would be made without it)
+                return note.set_text(&popup::tr(a.language(), "The picture is still loading. Try again in a moment."));
             }
             let text = about.buffer().map(|b| b.text(&b.start_iter(), &b.end_iter(), false));
             let text = text.flatten().map(|t| t.trim().to_owned()).unwrap_or_default();

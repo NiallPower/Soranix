@@ -148,6 +148,8 @@ Press `Ctrl+M` for a small bar with the song and the buttons. Double-click the s
 
 The Minimize button puts all player windows away while music keeps playing. Bring them back from the taskbar or tray.
 
+Rest the mouse on a button of the title bar to read what it does. Some Linux desktops don't minimize windows. Soranix says so then, and its windows stay open.
+
 ### Dock windows together
 <!-- words: snap attach move stick -->
 
@@ -183,9 +185,9 @@ Press the + button next to the service's name in the library, or `Ctrl+N`. Give 
 ### Search inside a playlist
 <!-- translate; words: filter find liked songs previous match clear search -->
 
-Open a playlist in the Library and press `Ctrl+F`. Type to select a matching song.
+Open a playlist in the Library and press `Ctrl+F`. Type a title, artist or album to show matches among the songs already loaded.
 
-Press `Enter` for the next match, `Shift+Enter` for the previous match, or `Esc` to clear the search.
+Press `Enter` for the next match, `Shift+Enter` for the previous match, or `Esc` to show the full list again.
 
 ### Search for exactly what you want
 <!-- go: library; tip; words: commands filter year operator -->
@@ -246,6 +248,16 @@ Playing something from the library shows its songs in the playlist window. Your 
 
 **MISC** > **SORT LIST** sorts by title, artist or file name, mixes the order, or turns it around. **REM** > **REM MISC** removes duplicates, or songs whose file is gone.
 
+### Select duplicate songs
+<!-- go: playlist; words: duplicate copies preview review cleanup; translate -->
+
+Right-click a song in the full Playlist and choose **Select duplicate songs**. When the list has duplicates, this selects the extra copies of each song and leaves the first copy unselected. You can review the selection before removing anything.
+
+### Sort local songs by album
+<!-- go: playlist; words: misc sort list file disc track order; translate -->
+
+Open **MISC** > **SORT LIST** > **Sort local songs by album** when the Playlist has at least two local songs. Songs are grouped by album and ordered by disc and track using the tags already loaded. File names help order songs without track numbers. Streamed songs stay in their places.
+
 ### The buttons under the playlist
 <!-- go: playlist; words: add url dir file rem all crop sel inv zero misc file inf opts list link folder -->
 
@@ -255,6 +267,11 @@ Each one opens a few small buttons, in every skin:
 - **REM**: empties the playlist (**REM ALL**), keeps only the selected songs (**CROP**), or removes them (**REM SEL**).
 - **SEL**: turns the selection round (**INV SEL**), selects nothing (**SEL ZERO**) or everything (**SEL ALL**).
 - **MISC**: sorts (**SORT LIST**), shows the selected song's details (**FILE INF**), or opens the list menu (**MISC OPTS**).
+
+### Invert selection
+<!-- go: library; words: select everything except unselected rows filter; translate -->
+
+Select a few rows in the Library, right-click a selected row, and choose **Invert selection**. This selects the other rows shown in the list and clears the old selection. If the list is filtered, only matching rows take part.
 
 ### Only the playlists you made
 <!-- go: library; words: spotify soundcloud youtube by you mine own created filter -->
@@ -286,6 +303,8 @@ Right-click one or more songs in the Library, Playlist or Up Next, or a song in 
 
 Select one song in the Queue window. Press `Alt+Home` to move it to the top, or `Alt+End` to move it to the bottom. Use `Alt+Up` or `Alt+Down` to move it one place.
 
+In Up Next, right-click one song and choose **Move to top of queue** or **Move to bottom of queue**. The song stays selected and playback carries on.
+
 ### Open Share with S
 <!-- go: playlist; words: share copy link title keyboard shortcut right click; translate -->
 
@@ -297,6 +316,8 @@ In the Spotify Library, right-click a playlist and press `S` to open **Share**. 
 <!-- go: playlist; words: local music clipboard filename location; translate -->
 
 Right-click one local song and choose **Share** > **Copy file path**. You can paste the full path into a file dialog or another app.
+
+Select two or more local songs, then right-click and choose **Share** > **Copy file paths**. You get one full path per line, in the order the songs appear.
 
 ### Open the playlist picker with P
 <!-- go: library; words: add to service playlist keyboard shortcut right click; translate -->
@@ -313,10 +334,30 @@ Select one or more songs in the Library. Right-click the selection and press `E`
 
 In the Playlist window, open **List options** and turn on **Show Up Next**. Double-click a song to jump to it. Turn off **Show Up Next** to see the full playlist again.
 
+### Save Up Next as a playlist
+<!-- go: playlist; words: queue upcoming save mix my lists shuffle; translate -->
+
+In the Playlist window, open **List options** and choose **Save Up Next as a playlist…**. Name the list to keep the upcoming songs in their shown order under **My lists**. The current song keeps playing.
+
 ### Show current song
 <!-- go: playlist; words: find playing current song scroll; translate -->
 
 In the Playlist window, open **List options** and choose **Show current song**. The full playlist scrolls to the song and selects it. Playback carries on.
+
+### Show in Playlist
+<!-- go: playlist; words: find queue upcoming next song scroll right click; translate -->
+
+Right-click one song in Queue or Up Next and choose **Show in Playlist**. The full playlist opens and selects that row. The current song keeps playing.
+
+### Move songs in the Playlist
+<!-- go: playlist; words: reorder selected songs top bottom right click; translate -->
+
+Select one or more songs in the full Playlist. Right-click the selection and choose **Move to start of playlist** or **Move to end of playlist**. The songs stay selected and keep their order. Playback carries on.
+
+### Select songs from this album
+<!-- go: playlist; words: local files album select all discs right click; translate -->
+
+Right-click one local song in the full Playlist and choose **Select songs from this album**. This selects the local songs from that album already in the Playlist, including any other discs.
 
 ### Mix songs from every service in one playlist
 <!-- go: mylists; tip; words: my lists mixed combine different -->
@@ -347,12 +388,27 @@ In **My lists** press **IMPORT** and open a CSV file from TuneMyMusic, Exportify
 
 **LIST OPTS** > **Save playlist...** keeps the songs of the playlist window in a file, and **Open playlist...** brings them back.
 
+### Save selection as M3U8
+<!-- go: playlist; words: export local songs selected playlist file; translate -->
+
+Select two or more local songs in the Library, Playlist or Up Next. Right-click and choose **Save selection as M3U8…** to save those songs in the order they appear. Use **Open playlist...** to open the file again.
+
 ## Lyrics and song info
 
 ### See the lyrics
 <!-- go: now; words: words text karaoke sing now playing -->
 
 Main menu > **Now Playing window**, then **LYRICS**. They follow the song when timed ones exist. Click a line to jump there. Scroll freely: a few seconds later they follow the song again. The cover and the lyrics are squares. The small button at the top right puts the cover on top and the lyrics below, or both side by side (also in Settings > Look and windows). When a song has several artists, click a name to open that one.
+
+### Copy lyrics
+<!-- go: now; words: words text clipboard paste karaoke; translate -->
+
+Right-click the lyrics in Now Playing and choose **Copy lyrics**. You can paste them as plain text, without timestamps.
+
+### Copy cover art
+<!-- go: now; words: album artwork picture image clipboard paste; translate -->
+
+Right-click the cover in Now Playing and choose **Copy cover art**. You can paste it into an app that accepts images.
 
 ### Wrong or missing lyrics
 <!-- go: now; words: search change pick other -->
@@ -461,6 +517,13 @@ Switch on **AUTO** in the equalizer. What you set while a song plays comes back 
 <!-- go: set:sound; words: output device bluetooth audio -->
 
 Settings > Sound and playback > **Sound output**. Only Soranix moves; other programs stay where they are.
+
+### Blend songs into each other
+<!-- go: set:sound; words: crossfade fade gapless gap mix transition -->
+
+Settings > Sound and playback > **Blend songs into each other**. Pick 2 to 12 seconds: the next song starts quietly while the last one fades out.
+
+Spotify Premium, radio, live streams and music videos play as before. Very short songs aren't blended either. When it's off, your own music files follow each other without a gap.
 
 ### Stop by itself: sleep timer
 <!-- go: menu; tip; words: night bed off keyboard shortcut right click; translate -->

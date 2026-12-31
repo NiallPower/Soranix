@@ -393,6 +393,8 @@ pub struct Letters {
     /// What is behind them, row by row (a space is made of it).
     pub back_on: [Rgb; 7],
     pub back_off: [Rgb; 7],
+    /// The last column of the Z, lit and dim, is the end of the picture and not a part of it.
+    pub z_end: [bool; 2],
 }
 /// A column in the background's colour (the row's first pixel) is between two letters.
 pub fn letter_row(at: &dyn Fn(i32, i32) -> Rgb, width: i32, y: i32) -> Option<Vec<(i32, i32)>> {
@@ -448,9 +450,29 @@ pub fn letters(gen: Option<&Pic>) -> Option<Letters> {
                 (0..a.1).all(|k| contrast(at(a.0 + k, 88 + r), at(b.0 + k, 96 + r)) <= 1.15)
             })
     });
+    let end = |rows: &[(i32, i32)], y: i32, back: &[Rgb; 7]| {
+        let x = rows[25].0 + rows[25].1 - 1;
+        plain(x, y) && (0..7).all(|r| apart(at(x, y + r), back[r as usize]) > 12)
+    };
+    let z_end = [end(&on, 88, &back_on), end(&off, 96, &back_off)];
+    // How much of the letters there is to see: some skins' dim ones have only a few of their lines.
+    let ink = |rows: &[(i32, i32)], y: i32, back: &[Rgb; 7]| {
+        let dots = rows.iter().flat_map(|(x, w)| (*x..x + w).flat_map(|x| (0..7).map(move |r| (x, r))));
+        dots.filter(|(x, r)| contrast(at(*x, y + r), back[*r as usize]) >= 2.).count()
+    };
+    // (only their lines from left to right can be seen: letters like H, I and L need an upright one)
+    let upright = |(x, w): (i32, i32)| {
+        let seen = |x: i32| (0..7).filter(|r| contrast(at(x, 88 + r), back_on[*r as usize]) >= 1.5).count();
+        (x..x + w).any(|x| seen(x) > 3)
+    };
+    if "BDEFHIKLMNPR".bytes().filter(|b| upright(on[(b - b'A') as usize])).count() < 7 {
+        return None;
+    }
+    let faint = ink(&off, 96, &back_off) * 2 < ink(&on, 88, &back_on);
     // (the others' can hardly be seen: the lit ones, dimmed, there too)
-    if seen(&off, 96, &back_off, 2.) < 24 {
+    if faint || seen(&off, 96, &back_off, 2.) < 24 {
         return Some(Letters {
+            z_end: [z_end[0]; 2],
             off: on.clone(),
             on,
             off_y: 88,
@@ -466,13 +488,109 @@ pub fn letters(gen: Option<&Pic>) -> Option<Letters> {
         same,
         back_on,
         back_off,
+        z_end,
     })
+}
+/// A sign that gen.bmp has no letter for, out of the strokes of its I.
+fn sign(gen: &Pic, (x, w): (i32, i32), y: i32, back: &[Rgb; 7], c: char) -> Option<Pic> {
+    let ink = |x: i32, r: i32| contrast(gen.at(x, y + r), back[r as usize]) >= 1.8;
+    let stem: Vec<i32> = (x..x + w).filter(|x| ink(*x, 3)).collect();
+    let (first, last) = (*stem.first()?, *stem.last()?);
+    let wide = last - first + 1;
+    if wide > 4 {
+        return None;
+    }
+    let (top, foot) = ((0..7).find(|r| ink(first, *r))?, (0..7).rev().find(|r| ink(first, *r))?);
+    let thick = wide.min(2);
+    // (each with a free column after it, like the letters)
+    let rows = |rows: &[(i32, i32)]| {
+        let mut p = Pic::new(wide + 1, 7);
+        for (r, n) in rows {
+            p.put(gen, first, y + r, wide, *n, 0, *r)
+        }
+        p
+    };
+    let dot = (foot + 1 - thick, thick);
+    Some(match c {
+        '\'' | '\u{2019}' => rows(&[(top, 3)]),
+        '.' | ',' => rows(&[dot]),
+        ':' => rows(&[(top + 1, thick), dot]),
+        '\u{2026}' => {
+            let (one, mut p) = (rows(&[dot]), Pic::new(3 * (wide + 1), 7));
+            for i in 0..3 {
+                p.put(&one, 0, 0, one.w, 7, i * one.w, 0)
+            }
+            p
+        }
+        '-' | '\u{2013}' | '\u{2014}' => {
+            let mut p = Pic::new(5, 7);
+            p.fill(0, 3, 4, thick, gen.at(first, y + 3));
+            p
+        }
+        _ => return None,
+    })
+}
+/// The same on nothing, so that the bar is seen between the words. `None`: it has something else
+/// than A to Z and a few signs.
+pub fn clear_title(gen: &Pic, l: &Letters, text: &str, front: bool) -> Option<Pic> {
+    let text = capitals(text);
+    let (rows, y, back) = if front {
+        (&l.on, 88, &l.back_on)
+    } else {
+        (&l.off, l.off_y, &l.back_off)
+    };
+    let one = |c: char| -> Option<Pic> {
+        if c == ' ' {
+            return Some(Pic::new(5, 7));
+        }
+        if !c.is_ascii_uppercase() {
+            return sign(gen, rows[8], y, back, c);
+        }
+        let (x, w) = rows[c as usize - 'A' as usize];
+        let mut p = gen.part(x, y, w, 7);
+        if c == 'Z' && l.z_end[usize::from(!front)] {
+            (0..7).for_each(|r| p.clear(w - 1, r))
+        }
+        Some(p)
+    };
+    let all: Vec<Pic> = text.chars().map(one).collect::<Option<_>>()?;
+    if all.is_empty() {
+        return None;
+    }
+    let (mut out, mut x) = (Pic::new(all.iter().map(|p| p.w).sum(), 7), 0);
+    for p in all {
+        out.put(&p, 0, 0, p.w, 7, x, 0);
+        x += p.w
+    }
+    Some(out)
+}
+fn capitals(text: &str) -> String {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+    // (not taken apart: the three dots)
+    let text: String = text.nfd().filter(|c| !is_combining_mark(*c)).collect();
+    text.trim().to_uppercase()
+}
+/// As much of a title as has room, with three dots where it stops. `wide`: how wide a text is.
+pub fn shorten(title: &str, room: i32, wide: impl Fn(&str) -> i32) -> String {
+    if wide(title) <= room {
+        return title.to_owned();
+    }
+    let ends: Vec<_> = title.char_indices().map(|(i, _)| i).collect();
+    let cut = |i| format!("{}\u{2026}", title[..i].trim_end());
+    // Each measurement can shape text or assemble skin glyphs. Narrow the search by
+    // character boundaries instead of measuring every successively shorter title.
+    let fit = ends.partition_point(|&i| wide(&cut(i)) <= room);
+    fit.checked_sub(1).map(|i| cut(ends[i])).unwrap_or_default()
+}
+/// How many columns to leave free beside a title, so that its words don't touch the plate's end:
+/// what is missing to four calm ones.
+pub fn beside(end: &Pic, plate: &Pic) -> i32 {
+    let like = |x: &i32| (2..12).all(|y| apart(end.at(*x, y), plate.at(12, y)) <= 24);
+    4 - (0..4).take_while(like).count() as i32
 }
 /// A window's title in the skin's letters. `None`: it has something else than A to Z.
 pub fn title(gen: &Pic, l: &Letters, text: &str, front: bool) -> Option<Pic> {
-    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
-    let text: String = text.nfd().filter(|c| !is_combining_mark(*c)).collect();
-    let text = text.trim().to_uppercase();
+    let text = capitals(text);
     if text.is_empty() || !text.bytes().all(|b| b == b' ' || b.is_ascii_uppercase()) {
         return None;
     }

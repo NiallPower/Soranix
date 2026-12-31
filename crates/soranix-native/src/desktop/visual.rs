@@ -631,7 +631,8 @@ impl App {
             }
             // Only what moves: not the frame around it.
             let (w, h) = (v.width_request(), v.height_request());
-            v.queue_draw_area(12, 36, w - 24, h - 76);
+            let [x, y, right, below] = [12, 36, 24, 76].map(|n| size::by(n, a.zoom.get()));
+            v.queue_draw_area(x - 1, y - 1, w - right + 2, h - below + 2);
             glib::ControlFlow::Continue
         });
     }
@@ -676,8 +677,9 @@ impl App {
                 // (and in a wide playlist, on skins that have a display there)
                 let (p, list) = (a.p.borrow(), &a.views[2]);
                 let (w, h) = (list.width_request(), list.height_request());
-                if !p.classic && list.is_mapped() && skin::paint::small_display(&p.art, w / 2) {
-                    list.queue_draw_area(w - 450, h - 76, 150, 76)
+                if !p.classic && list.is_mapped() && skin::paint::small_display(&p.art, a.skin_x(2, w)) {
+                    let [x, wide, high] = [450, 150, 76].map(|n| size::by(n, a.zoom.get()));
+                    list.queue_draw_area(w - x - 1, h - high - 1, wide + 2, high + 1)
                 }
             }
             if still && !a.visual_plays() {
@@ -766,7 +768,7 @@ impl App {
         let frame = (!p.classic).then(|| p.art.look.bottom.unwrap_or(14));
         let (spectrum_end, label_y, _) = visual_footer(h, frame);
         // As many pixels as the screen has there, or it gets blurred.
-        let dense = self.views[5].scale_factor() as f64;
+        let dense = self.views[5].scale_factor() as f64 * self.zoom.get();
         let _ = c.save();
         c.translate(12., 36.);
         self.visual_in(

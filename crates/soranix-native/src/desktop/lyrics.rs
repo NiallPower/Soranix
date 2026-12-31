@@ -82,7 +82,7 @@ fn timestamp(tag: &str) -> Option<i64> {
 fn parse(raw: &str) -> Vec<(i64, String)> {
     let mut lines = vec![];
     let mut offset = 0;
-    for line in raw.trim_start_matches('\u{feff}').lines() {
+    for line in raw.trim_start_matches('\u{feff}').split(['\r', '\n']) {
         let mut text = line.trim();
         let tag = text
             .strip_prefix('[')
@@ -107,11 +107,11 @@ fn parse(raw: &str) -> Vec<(i64, String)> {
             lines.push((ms, text.to_owned()))
         }
     }
-    // A positive LRC offset moves every line earlier, even if the tag comes last.
+    // Preserve the order of lines that land together at zero after applying the offset.
+    lines.sort_by_key(|l| l.0);
     for (ms, _) in &mut lines {
         *ms = ms.saturating_sub(offset).max(0);
     }
-    lines.sort_by_key(|l| l.0);
     lines
 }
 /// What is kept for a song: the lyrics found or picked for it, and how they were lined up.
@@ -174,6 +174,59 @@ fn lrc(lines: &[(i64, String)]) -> String {
     };
     lines.iter().map(line).collect::<Vec<_>>().join("\n")
 }
+fn copyable_lyrics(plain: &str, timed: &[(i64, String)]) -> Option<String> {
+    if timed.is_empty() {
+        return (!plain.trim().is_empty()).then(|| plain.to_owned());
+    }
+    if !timed.iter().any(|(_, line)| !line.trim().is_empty()) {
+        return None;
+    }
+    Some(
+        timed.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n")
+    )
+}
+
+#[test]
+fn timed_lyrics_accept_carriage_return_line_endings() {
+    for ending in ["\n", "\r\n", "\r"] {
+        let text = [
+            "\u{feff}[ar:Example]",
+            "[00:01] First",
+            "[00:02]",
+            "[00:03] Third",
+            "[offset:500]",
+        ]
+        .join(ending);
+        let timed = parse(&text);
+        assert_eq!(
+            timed,
+            [(500, "First".into()), (1500, String::new()), (2500, "Third".into())]
+        );
+        assert_eq!(copyable_lyrics("", &timed).as_deref(), Some("First\n\nThird"));
+    }
+}
+
+#[test]
+fn offset_lyrics_keep_their_order_when_earlier_lines_land_at_zero() {
+    let lines = parse("[00:02] Second\n[00:04] Third\n[00:01] First\n[offset:3000]");
+    assert_eq!(lines, [(0, "First".into()), (0, "Second".into()), (1000, "Third".into())]);
+    assert_eq!(copyable_lyrics("", &lines).as_deref(), Some("First\nSecond\nThird"));
+}
+
+#[test]
+fn copying_lyrics_keeps_the_words_and_line_order() {
+    let plain = "First line\n\nÚltima linha";
+    assert_eq!(copyable_lyrics(plain, &[]).as_deref(), Some(plain));
+
+    let timed = parse("[ar:Example]\n[00:07]Última linha\n[00:01][00:05]First line\n[00:03]");
+    assert_eq!(
+        copyable_lyrics("", &timed).as_deref(),
+        Some("First line\n\nFirst line\nÚltima linha")
+    );
+    assert_eq!(copyable_lyrics(" \n ", &[]), None);
+    assert_eq!(copyable_lyrics("", &parse("[00:01]\n[00:03]")), None);
+}
+
 pub(super) fn is_timed(text: &str) -> bool {
     !parse(text).is_empty()
 }
@@ -304,7 +357,39 @@ impl App {
                     a.line_clicked(row)
                 }
             },
-        )
+        );
+        let weak = Rc::downgrade(self);
+        self.timing.view.on_context_menu(move || {
+            let Some(item) = weak.upgrade().and_then(|a| a.copy_lyrics_item()) else {
+                return false;
+            };
+            let menu = popup::popup();
+            menu.append(&item);
+            popup::show(menu);
+            true
+        });
+        let weak = Rc::downgrade(self);
+        self.lyrics_text.connect_populate_popup(move |_, menu| {
+            if let Some(item) = weak.upgrade().and_then(|a| a.copy_lyrics_item()) {
+                let separator = gtk::SeparatorMenuItem::new();
+                menu.append(&separator);
+                menu.append(&item);
+                separator.show();
+                item.show();
+            }
+        });
+    }
+    fn copy_lyrics_item(self: &Rc<Self>) -> Option<gtk::MenuItem> {
+        let text = copyable_lyrics(&self.timing.plain.borrow(), &self.timing.raw.borrow())?;
+        let item = gtk::MenuItem::with_label(&popup::tr(self.language(), "Copy lyrics"));
+        let weak = Rc::downgrade(self);
+        item.connect_activate(move |_| {
+            if let Some(a) = weak.upgrade() {
+                controls::copy(&text);
+                a.flash("Lyrics copied", 1500);
+            }
+        });
+        Some(item)
     }
     pub fn timing_controls(self: &Rc<Self>, f: &gtk::Fixed) {
         let t = &self.timing;

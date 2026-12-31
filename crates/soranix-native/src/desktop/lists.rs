@@ -1,5 +1,6 @@
 //! The windows for lists of songs: "Queue" (what plays next) and "My lists" (the lists the user
 //! made, with songs of every service).
+use super::controls::SongMenuSource;
 use super::*;
 use gtk::glib::Propagation;
 
@@ -118,6 +119,21 @@ enum UpcomingMove {
     Last,
 }
 
+impl UpcomingMove {
+    fn destination(self, at: usize, len: usize) -> Option<usize> {
+        if at >= len {
+            return None;
+        }
+        let to = match self {
+            Self::Earlier => at.checked_sub(1)?,
+            Self::Later => at + 1,
+            Self::First => 0,
+            Self::Last => len - 1,
+        };
+        (to < len && to != at).then_some(to)
+    }
+}
+
 impl UpcomingRows {
     fn matches(&self, q: &Queue) -> bool {
         self.version == Some(q.version) && self.rows == q.upcoming()
@@ -127,7 +143,7 @@ impl UpcomingRows {
         self.version = Some(q.version);
         self.rows.clear();
         self.rows.extend_from_slice(q.upcoming());
-        self.total = self.rows.iter().map(|&i| q.tracks[i].dur).fold(0, u64::saturating_add);
+        self.total = q.upcoming_tracks().map(|t| t.dur).fold(0, u64::saturating_add);
     }
 
     fn row(&self, q: &Queue, at: usize) -> Option<usize> {
@@ -143,21 +159,16 @@ impl UpcomingRows {
     }
 
     fn move_song(&self, q: &mut Queue, at: usize, how: UpcomingMove) -> Option<usize> {
-        let len = self.current_rows(q).len();
-        if at >= len {
-            return None;
-        }
-        let to = match how {
-            UpcomingMove::Earlier => at.checked_sub(1)?,
-            UpcomingMove::Later => at + 1,
-            UpcomingMove::First => 0,
-            UpcomingMove::Last => len - 1,
-        };
-        if to >= len || at == to {
-            return None;
-        }
+        let to = how.destination(at, self.current_rows(q).len())?;
         q.move_next(at, to);
         Some(to)
+    }
+
+    fn menu_position(&self, q: &Queue, version: u64, row: usize) -> Option<usize> {
+        if q.version != version {
+            return None;
+        }
+        self.current_rows(q).iter().position(|&shown| shown == row)
     }
 }
 
@@ -168,6 +179,7 @@ impl Upcoming {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let heading = gtk::Label::new(None);
         heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        heading.set_widget_name("up-next-head");
         panel.pack_start(&heading, false, false, 3);
         panel.pack_start(&table.scroll, true, true, 0);
         let view = app.views[2].clone();
@@ -202,7 +214,7 @@ impl Upcoming {
                 selection.select_path(&path);
             }
             let rows = a.playlist_picks(&a.p.borrow().queue);
-            a.song_menu(rows, true);
+            a.song_menu(rows, SongMenuSource::UpNext);
             Propagation::Stop
         });
         Self { table, panel, heading, shown: Default::default() }
@@ -235,6 +247,7 @@ impl App {
                 up
             });
             up.table.wear_like(&self.playlist);
+            up.table.zoom(self.zoom.get());
             self.playlist_view.set_visible_child(&up.panel);
         } else {
             self.playlist_view.set_visible_child(&self.playlist.scroll);
@@ -244,11 +257,28 @@ impl App {
 
     pub(super) fn show_current_song(self: &Rc<Self>) {
         let row = self.p.borrow().queue.index();
-        let Some(row) = row else { return };
+        if let Some(row) = row {
+            self.show_playlist_row(row);
+        }
+    }
+
+    pub(super) fn show_playlist_row(self: &Rc<Self>, row: usize) {
+        if self.mini.borrow().is_some() {
+            self.mini_mode();
+        }
+        if self.rolls.borrow().contains_key(&2) {
+            self.shade(2);
+        }
+        if self.windows[2].is_visible() {
+            self.windows[2].present();
+        } else {
+            self.toggle(2);
+        }
         if self.up_next_on() {
             self.set_playlist_view(false);
         }
         self.playlist.select(row);
+        self.playlist.tree.grab_focus();
     }
 
     pub(super) fn playlist_table(&self) -> &Table {
@@ -258,6 +288,35 @@ impl App {
     fn up_next_row(&self, at: usize) -> Option<usize> {
         let p = self.p.borrow();
         self.up_next.get()?.shown.borrow().row(&p.queue, at)
+    }
+
+    pub(super) fn up_next_move_items(self: &Rc<Self>, menu: &gtk::Menu, version: u64, row: usize) {
+        let Some(up) = self.up_next.get() else { return };
+        let p = self.p.borrow();
+        let shown = up.shown.borrow();
+        let Some(at) = shown.menu_position(&p.queue, version, row) else { return };
+        for (label, how) in [
+            ("Move to top of queue", UpcomingMove::First),
+            ("Move to bottom of queue", UpcomingMove::Last),
+        ] {
+            if how.destination(at, shown.rows.len()).is_some() {
+                self.item(menu, label, move |a| a.move_up_next_song(version, row, how));
+            }
+        }
+    }
+
+    fn move_up_next_song(&self, version: u64, row: usize, how: UpcomingMove) {
+        let Some(up) = self.up_next.get().filter(|_| self.up_next_on()) else { return };
+        let moved = {
+            let mut p = self.p.borrow_mut();
+            let shown = up.shown.borrow();
+            shown.menu_position(&p.queue, version, row)
+                .and_then(|at| shown.move_song(&mut p.queue, at, how))
+        };
+        if let Some(to) = moved {
+            self.refresh_queue();
+            up.table.select(to);
+        }
     }
 
     pub(super) fn playlist_picks(&self, q: &Queue) -> Vec<usize> {
@@ -323,6 +382,39 @@ fn playlist_up_next_addresses_occurrences_in_the_play_order() {
 }
 
 #[test]
+#[ignore = "uses GTK's display backend to render offscreen"]
+fn showing_an_upcoming_song_selects_its_exact_playlist_row() {
+    gtk::init().unwrap();
+    let duplicate = Track { id: "same".into(), title: "Same song".into(), ..Track::empty() };
+    let playing = Track { title: "Playing".into(), ..Track::empty() };
+    let between = Track { title: "Between".into(), ..Track::empty() };
+    let mut queue = Queue::default();
+    queue.replace(vec![playing, duplicate.clone(), between]);
+    queue.toggle_shuffle();
+    queue.play_next(vec![duplicate]);
+
+    let mut shown = UpcomingRows::default();
+    shown.read(&queue);
+    let row = shown.row(&queue, 0).unwrap();
+    let other = queue.upcoming().iter().copied().skip(1)
+        .find(|&i| queue.tracks[i].id == "same").unwrap();
+    assert_ne!(row, other);
+    assert_eq!(queue.tracks[row].id, "same");
+
+    let playlist = Table::new(false);
+    let window = gtk::OffscreenWindow::new();
+    window.add(&playlist.scroll);
+    window.show_all();
+    playlist.fill(&queue.tracks);
+    playlist.select(other);
+    playlist.select(row);
+    playlist.tree.grab_focus();
+    assert_eq!(playlist.selected(), [row]);
+    assert_eq!(queue.current().unwrap().title, "Playing");
+    assert_eq!(shown.row(&queue, 0), Some(row));
+}
+
+#[test]
 fn queue_window_rejects_rows_from_before_a_track_advanced() {
     let song = |title: &str| Track { title: title.into(), ..Track::empty() };
     let mut q = Queue::default();
@@ -374,6 +466,37 @@ fn queue_window_moves_a_song_to_either_end() {
         assert!(q.advance(false, true));
         assert_eq!(q.current().unwrap().title, order[0]);
     }
+}
+
+#[test]
+fn up_next_menu_moves_the_selected_occurrence_after_shuffle() {
+    let song = |title: &str| Track { title: title.into(), ..Track::empty() };
+    let repeated = song("Repeated");
+    let mut q = Queue::default();
+    q.replace(vec![song("Playing"), repeated.clone(), song("Another")]);
+    q.toggle_shuffle();
+    q.play_next(vec![repeated]);
+    let mut shown = UpcomingRows::default();
+    shown.read(&q);
+    let first = q.upcoming()[0];
+    let selected = q.upcoming().iter().copied()
+        .find(|&row| row != first && q.tracks[row].title == "Repeated")
+        .unwrap();
+    let version = q.version;
+    let at = shown.menu_position(&q, version, selected).unwrap();
+    assert!(UpcomingMove::First.destination(0, shown.rows.len()).is_none());
+    assert_eq!(shown.move_song(&mut q, at, UpcomingMove::First), Some(0));
+    assert_eq!(&q.upcoming()[..2], &[selected, first]);
+    assert_eq!(q.tracks.len(), 4);
+    assert_eq!(q.current().unwrap().title, "Playing");
+
+    shown.read(&q);
+    assert_eq!(shown.menu_position(&q, version, first), None);
+    let version = q.version;
+    assert!(q.advance(false, true));
+    shown.read(&q);
+    assert_eq!(q.version, version);
+    assert_eq!(shown.menu_position(&q, version, selected), None);
 }
 
 #[test]
@@ -500,7 +623,7 @@ impl App {
                 .and_then(|i| list.borrow().row(&a.p.borrow().queue, i));
             match row {
                 Some(row) if e.button() == 3 => {
-                    a.song_menu(vec![row], true);
+                    a.song_menu(vec![row], SongMenuSource::PlayingOrder);
                     Propagation::Stop
                 }
                 _ => Propagation::Proceed,

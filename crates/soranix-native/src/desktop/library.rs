@@ -299,8 +299,8 @@ pub struct Library {
     /// The user's own playlists in the side bar: songs can be dropped on them.
     pub(super) own_lists: RefCell<Vec<(gtk::Button, String, String)>>,
     mix_widgets: RefCell<Vec<gtk::Widget>>,
-    /// The search box finds songs in the open list.
-    within: Cell<bool>,
+    /// The catalog text and placeholder to restore after filtering the open list.
+    catalog_query: RefCell<Option<(glib::GString, Option<glib::GString>)>>,
     /// The user sorted the list: this isn't the playlist's own order.
     pub(super) sorted: Cell<bool>,
     pub(super) local_turn: Cell<usize>,
@@ -482,7 +482,7 @@ impl Library {
             stars: Default::default(),
             own_lists: Default::default(),
             mix_widgets: Default::default(),
-            within: Default::default(),
+            catalog_query: Default::default(),
             sorted: Default::default(),
             local_turn: Default::default(),
             local_takes: Default::default(),
@@ -513,7 +513,7 @@ impl Library {
         if sorted {
             sort_songs(&mut rows, self.sortby.get(), self.sort_desc.get());
         }
-        self.show(rows, heading);
+        self.show_rows(rows, heading);
         self.own_order.replace(own);
         if let Some(page) = page {
             self.label_page(page);
@@ -562,6 +562,7 @@ impl Library {
         self.show_page(rows, name);
     }
     fn yandex_discover_message(&self) {
+        self.clear_list_filter();
         self.message.set_text(&popup::tr(self.language.get(), YANDEX_DISCOVER_SIGN_IN));
         self.pages.set_visible_child_name("message");
         self.count.set_text("");
@@ -575,7 +576,10 @@ impl Library {
         self.generation.get()
     }
     pub(super) fn show(&self, rows: Vec<Track>, heading: &str) {
-        self.within.set(false);
+        self.clear_list_filter();
+        self.show_rows(rows, heading);
+    }
+    fn show_rows(&self, rows: Vec<Track>, heading: &str) {
         self.sorted.set(false);
         self.own_order.take();
         self.cards_mode.set(false);
@@ -601,6 +605,7 @@ impl Library {
         } else {
             self.status.set_text("")
         }
+        self.refresh_list_filter();
     }
     /// Remember which Spotify or YouTube Music list is shown and where it goes on.
     pub(super) fn came_from(&self, item: &Track, next: Option<String>) {
@@ -626,6 +631,9 @@ impl Library {
     }
     /// The arrow beside the name of the column this list is sorted by.
     pub(super) fn show_order(&self) {
+        self.table.show_order(self.column_sort())
+    }
+    fn column_sort(&self) -> Option<(usize, bool)> {
         // The songs on this computer come sorted, but an album keeps its own order, and 4 is the
         // file name there: no column has it.
         let local = || {
@@ -634,8 +642,13 @@ impl Library {
                     s.op == "local" && s.args.first().and_then(Value::as_str) != Some("album")
                 })
         };
-        let by = (self.sorted.get() || local()).then(|| (self.sortby.get(), self.sort_desc.get()));
-        self.table.show_order(by)
+        (self.sorted.get() || local()).then(|| (self.sortby.get(), self.sort_desc.get()))
+    }
+    fn next_column_sort(&self, col: usize) -> Option<(usize, bool)> {
+        clicked(self.column_sort(), col, self.own_order.borrow().is_some())
+    }
+    fn uses_local_sort(&self, service: usize) -> bool {
+        service == 0 && self.sortby.get() != 4 && !self.cards_mode.get() && self.open_mix().is_none()
     }
     pub(super) fn local_page(&self) -> Option<(String, String)> {
         let s = self.source_of.borrow();
@@ -658,6 +671,7 @@ impl Library {
         self.generation.set(self.generation.get() + 1);
         self.table.fill(&rows);
         self.rows.replace(rows);
+        self.refresh_list_filter();
     }
     /// Some songs were dragged: `order` says which row each one was.
     pub(super) fn moved(&self, order: &[usize], rows: Vec<Track>) {
@@ -665,6 +679,7 @@ impl Library {
         self.generation.set(self.generation.get() + 1);
         self.table.reorder(order);
         self.rows.replace(rows);
+        self.refresh_list_filter();
     }
     /// These songs have a star now, or none.
     pub(super) fn starred(&self, ids: &[String], on: bool) {
@@ -740,12 +755,15 @@ impl Library {
         if let Some(i) = rows.iter().position(|row| row.key() == t.key()) {
             rows[i] = t.clone();
             self.table.set_row(i, t);
+            drop(rows);
+            self.refresh_list_filter();
         }
     }
     pub(super) fn refresh_covers(&self) {
         self.requested.borrow_mut().clear();
         self.generation.set(self.generation.get() + 1);
         self.table.fill(&self.rows.borrow());
+        self.refresh_list_filter();
     }
     pub(super) fn clear_cache(&self) {
         self.request_id();
@@ -761,13 +779,108 @@ impl Library {
             .filter_map(|i| rows.get(i).cloned())
             .collect()
     }
-    /// What is picked, or the whole list when nothing is.
+    /// What is picked, or every visible row when nothing is.
     pub(super) fn picked_or_all(&self) -> Vec<Track> {
         let picked = self.selected();
-        if picked.is_empty() {
-            return self.rows.borrow().clone();
+        if picked.is_empty() { self.visible_rows() } else { picked }
+    }
+    fn visible_rows(&self) -> Vec<Track> {
+        let rows = self.rows.borrow();
+        match self.list_matches(&rows) {
+            Some(hits) => hits.iter().map(|&i| rows[i].clone()).collect(),
+            None => rows.clone(),
         }
-        picked
+    }
+    /// A single selection may be the filter's own first match. The download button then uses
+    /// the whole visible list, just as it does when the filter hasn't selected anything.
+    pub(super) fn download_selection(&self) -> Option<Vec<Track>> {
+        let mut picked = self.selected();
+        picked.retain(|t| t.kind == "track");
+        if picked.len() > 1 {
+            Some(picked)
+        } else if self.filtering_list() {
+            let mut rows = self.visible_rows();
+            rows.retain(|t| t.kind == "track");
+            Some(rows)
+        } else {
+            None
+        }
+    }
+    pub(super) fn filtering_list(&self) -> bool {
+        self.catalog_query.borrow().is_some()
+    }
+    fn catalog_search_text(&self) -> glib::GString {
+        self.catalog_query.borrow().as_ref().map_or_else(|| self.query.text(), |(text, _)| text.clone())
+    }
+    /// Only unfiltered playback follows pages that haven't been loaded yet.
+    pub(super) fn next_playback_page(&self) -> Option<String> {
+        if self.filtering_list() { None } else { self.next.borrow().clone() }
+    }
+    fn can_filter_list(&self) -> bool {
+        self.pages.visible_child_name().as_deref() == Some("rows") && !self.rows.borrow().is_empty()
+    }
+    fn begin_list_filter(&self) {
+        if self.filtering_list() {
+            return;
+        }
+        self.catalog_query.replace(Some((self.query.text(), self.query.placeholder_text())));
+        self.query.set_placeholder_text(Some(&popup::tr(self.language.get(), "Filter loaded songs")));
+        self.query.set_text("");
+    }
+    pub(super) fn clear_list_filter(&self) {
+        let Some((text, placeholder)) = self.catalog_query.take() else { return };
+        let picks = self.table.selected();
+        self.table.show_matching(None);
+        if let [index] = picks.as_slice() {
+            self.table.select(*index);
+        } else {
+            for index in picks {
+                self.table.tree.selection().select_path(&gtk::TreePath::from_indicesv(&[index as i32]));
+            }
+        }
+        self.query.set_text(&text);
+        self.query.set_placeholder_text(placeholder.as_deref());
+        self.status.set_text("");
+        self.status.set_tooltip_text(None);
+    }
+    fn list_matches(&self, rows: &[Track]) -> Option<Vec<usize>> {
+        if !self.filtering_list() {
+            return None;
+        }
+        let words = self.query.text().to_lowercase();
+        let words: Vec<_> = words.split_whitespace().collect();
+        (!words.is_empty()).then(|| list_hits(rows, &words))
+    }
+    fn refresh_list_filter(&self) {
+        if self.filtering_list() {
+            self.find_within(ListFind::AtOrAfter);
+        }
+    }
+    fn find_within(&self, direction: ListFind) {
+        let hits = self.list_matches(&self.rows.borrow());
+        let selected = self.table.selected().first().copied();
+        if matches!(direction, ListFind::AtOrAfter) {
+            self.table.show_matching(hits.as_deref());
+        }
+        let message = match hits {
+            Some(hits) => match list_match_index(&hits, selected, direction) {
+                Some(at) => {
+                    self.table.select(hits[at]);
+                    popup::tr(self.language.get(), "{current} of {total} in this list")
+                        .replace("{current}", &(at + 1).to_string())
+                        .replace("{total}", &hits.len().to_string())
+                }
+                None => popup::tr(self.language.get(), "Nothing in this list matches"),
+            },
+            None => {
+                if let Some(i) = selected {
+                    self.table.select(i);
+                }
+                popup::tr(self.language.get(), LIST_FIND_HINT)
+            }
+        };
+        self.status.set_text(&message);
+        self.status.set_tooltip_text(Some(&message));
     }
 }
 fn key_of(t: &Track) -> String {
@@ -808,6 +921,34 @@ fn the_third_click_gives_the_lists_own_order() {
     let ids: Vec<_> = rows.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["c", "a", "a", "new"]);
 }
+#[test]
+#[ignore = "GTK needs a display"]
+fn the_first_title_click_sorts_an_album_in_ascending_order() {
+    gtk::init().unwrap();
+    let list = Library::new();
+    list.pages.add_named(&list.table.scroll, "rows");
+    list.show(vec![], "An album");
+    list.is_local("album", "album");
+    assert_eq!(list.next_column_sort(0), Some((0, false)));
+
+    list.is_local("all", "");
+    assert_eq!(list.next_column_sort(0), Some((0, true)));
+    list.is_mix("Mixed playlist");
+    assert_eq!(list.next_column_sort(0), Some((0, false)));
+}
+
+#[test]
+#[ignore = "GTK needs a display"]
+fn a_mixed_playlist_uses_its_own_sort_when_my_music_is_selected() {
+    gtk::init().unwrap();
+    let list = Library::new();
+    list.is_local("all", "");
+    assert!(list.uses_local_sort(0));
+    list.is_mix("Mixed playlist");
+    assert!(!list.uses_local_sort(0));
+    assert!(!list.uses_local_sort(SP));
+}
+
 #[test]
 fn year_sort_keeps_unknown_albums_last_in_both_directions() {
     let album = |subtitle: &str| Track { kind: "album".into(), artist: subtitle.into(), ..Track::empty() };
@@ -893,7 +1034,8 @@ fn library_translates_pages_and_keeps_added_date_order_as_rows_arrive() {
     let arrows = || {
         let arrow = |c: gtk::TreeViewColumn| {
             let arrow = c.widget()?.downcast::<gtk::Box>().ok()?.children().pop()?;
-            Some(arrow.is_visible().then(|| arrow.widget_name().to_string()))
+            // The Library has no mapped window in this test.
+            Some(arrow.get_visible().then(|| arrow.widget_name().to_string()))
         };
         list.table.tree.columns().into_iter().filter_map(arrow).collect::<Vec<_>>()
     };
@@ -1028,6 +1170,105 @@ fn list_search_moves_in_both_directions_and_wraps() {
 }
 
 #[test]
+#[ignore = "uses GTK's display backend to render offscreen"]
+fn library_filter_keeps_matches_linked_to_their_original_rows() {
+    gtk::init().unwrap();
+    let list = Rc::new(Library::new());
+    list.pages.add_named(&list.table.scroll, "rows");
+    let window = gtk::OffscreenWindow::new();
+    window.set_default_size(480, 300);
+    window.add(&list.pages);
+    window.show_all();
+    let weak = Rc::downgrade(&list);
+    list.query.connect_changed(move |_| {
+        if let Some(list) = weak.upgrade() {
+            list.refresh_list_filter();
+        }
+    });
+
+    let song = |id: &str, title: &str| Track {
+        id: id.into(),
+        title: title.into(),
+        ..Track::empty()
+    };
+    let rows = vec![
+        song("first", "First song"), song("blue", "Blue Night"),
+        song("third", "Third song"), song("a", "A Night"),
+    ];
+    list.query.set_text("Previous catalog search");
+    list.query.set_placeholder_text(Some("Search"));
+    list.show(rows.clone(), "Playlist");
+    list.next.replace(Some("page-two".into()));
+    assert_eq!(list.next_playback_page().as_deref(), Some("page-two"));
+    assert_eq!(list.catalog_search_text(), "Previous catalog search");
+    let count = || list.table.tree.model().unwrap().iter_n_children(None);
+    let selected = || list.selected().into_iter().map(|t| t.id).collect::<Vec<_>>();
+
+    list.begin_list_filter();
+    list.query.set_text("nIgHt");
+    assert_eq!(list.catalog_search_text(), "Previous catalog search");
+    assert_eq!(list.next_playback_page(), None);
+    assert_eq!(list.next.borrow().as_deref(), Some("page-two"));
+    assert_eq!(count(), 2);
+    assert_eq!(list.rows.borrow().len(), 4);
+    assert_eq!(selected(), ["blue"]);
+    let download_ids = || {
+        list.download_selection().map(|rows| rows.into_iter().map(|t| t.id).collect::<Vec<_>>())
+    };
+    assert_eq!(download_ids(), Some(vec!["blue".into(), "a".into()]));
+    assert_eq!(list.table.row_index(&gtk::TreePath::from_indicesv(&[1])), Some(3));
+    list.find_within(ListFind::Next);
+    assert_eq!(selected(), ["a"]);
+    list.find_within(ListFind::Previous);
+    assert_eq!(selected(), ["blue"]);
+    list.table.tree.selection().unselect_all();
+    assert_eq!(list.picked_or_all().into_iter().map(|t| t.id).collect::<Vec<_>>(), ["blue", "a"]);
+
+    list.sorted.set(true);
+    let (order, sorted) = song_order(&rows, 0, false);
+    list.moved(&order, sorted);
+    assert_eq!(count(), 2);
+    assert_eq!(selected(), ["a"]);
+
+    let mut longer = rows;
+    longer.extend((0..220).map(|_| song("day", "Day song")));
+    longer.push(song("last", "Last Night"));
+    list.show_longer(longer, "Playlist");
+    assert_eq!(count(), 3);
+    assert!(list.filtering_list());
+    let selection = list.table.tree.selection();
+    selection.unselect_all();
+    for row in [0, 2] {
+        selection.select_path(&gtk::TreePath::from_indicesv(&[row]));
+    }
+    assert_eq!(download_ids(), Some(selected()));
+    assert_eq!(selected().len(), 2);
+
+    list.query.set_text("Missing");
+    assert_eq!(count(), 0);
+    assert!(list.picked_or_all().is_empty());
+    assert_eq!(download_ids(), Some(vec![]));
+    list.query.set_text("third");
+    assert_eq!(selected(), ["third"]);
+    assert_eq!(download_ids(), Some(vec!["third".into()]));
+    list.next.replace(Some("page-three".into()));
+    list.clear_list_filter();
+    assert_eq!(count(), 225);
+    assert_eq!(selected(), ["third"]);
+    assert_eq!(download_ids(), None);
+    assert_eq!(list.next_playback_page().as_deref(), Some("page-three"));
+    assert_eq!(list.query.text(), "Previous catalog search");
+    assert_eq!(list.query.placeholder_text().as_deref(), Some("Search"));
+
+    list.begin_list_filter();
+    list.query.set_text("night");
+    list.show(vec![song("new", "New song")], "Another playlist");
+    assert!(!list.filtering_list());
+    assert_eq!(count(), 1);
+    assert_eq!(list.query.text(), "Previous catalog search");
+}
+
+#[test]
 fn sorted_library_rows_keep_their_original_indices() {
     let rows = ["Late", "Tied", "tied"].map(|title| Track {
         title: title.into(),
@@ -1147,7 +1388,7 @@ impl App {
     // Fetch the thumbnails of the rows in view. Never attach an old result to a new search.
     fn next_thumbnail(self: &Rc<Self>) {
         let l = &self.lib;
-        if !self.cfg.borrow().covers || !l.table.tree.is_mapped() {
+        if l.filtering_list() || !self.cfg.borrow().covers || !l.table.tree.is_mapped() {
             return;
         }
         let Some((first, last)) = l.table.tree.visible_range() else {
@@ -1273,45 +1514,29 @@ impl App {
         put(f, &l.query, x + 36, 31, w - x - 154, 27);
         let a = self.clone();
         l.query.connect_activate(move |_| {
-            if a.lib.within.get() {
-                a.find_within(ListFind::Next)
-            } else {
-                a.find()
-            }
+            a.find()
         });
         let weak = Rc::downgrade(self);
         l.query.connect_changed(move |_| {
-            if let Some(a) = weak.upgrade().filter(|a| a.lib.within.get()) {
-                a.find_within(ListFind::AtOrAfter)
+            if let Some(a) = weak.upgrade() {
+                a.lib.refresh_list_filter();
             }
         });
         let weak = Rc::downgrade(self);
-        l.query.connect_key_press_event(move |query, event| {
+        l.query.connect_key_press_event(move |_, event| {
             use glib::Propagation::{Proceed, Stop};
             use gtk::gdk::{keys::constants as key, ModifierType as Mod};
-            let Some(a) = weak.upgrade().filter(|a| a.lib.within.get()) else {
+            let Some(a) = weak.upgrade().filter(|a| a.lib.filtering_list()) else {
                 return Proceed;
             };
             let modifiers = event.state() & gtk::accelerator_get_default_mod_mask();
             match event.keyval() {
                 key::Return | key::KP_Enter if modifiers == Mod::SHIFT_MASK => {
-                    a.find_within(ListFind::Previous);
-                    Stop
-                }
-                key::Escape if modifiers.is_empty() && !query.text().is_empty() => {
-                    query.set_text("");
-                    a.status(&popup::tr(a.language(), LIST_FIND_HINT));
+                    a.lib.find_within(ListFind::Previous);
                     Stop
                 }
                 _ => Proceed,
             }
-        });
-        let weak = Rc::downgrade(self);
-        l.query.connect_focus_out_event(move |_, _| {
-            if let Some(a) = weak.upgrade() {
-                a.lib.within.set(false)
-            }
-            glib::Propagation::Proceed
         });
         let a = self.clone();
         classic_button(&l.search_button);
@@ -1415,9 +1640,7 @@ impl App {
             c.connect_clicked(move |_| {
                 let col = i - 1;
                 let l = &a.lib;
-                let now = (l.sorted.get() || a.svc() == 0).then(|| (l.sortby.get(), l.sort_desc.get()));
-                let has_own_order = l.own_order.borrow().is_some();
-                let Some((by, back)) = clicked(now, col, has_own_order) else {
+                let Some((by, back)) = l.next_column_sort(col) else {
                     return a.unsort_rows();
                 };
                 l.sortby.set(by);
@@ -1842,12 +2065,13 @@ impl App {
         self.lib.generation.set(self.lib.generation.get() + 1);
         self.lib.sorted.set(false);
         self.lib.table.fill(&rows);
+        self.lib.refresh_list_filter();
         self.lib.show_order()
     }
     fn sort_rows(self: &Rc<Self>) {
         let (i, desc) = (self.lib.sortby.get(), self.lib.sort_desc.get());
         let cards = self.lib.cards_mode.get();
-        let local = self.svc() == 0 && i != 4 && !cards;
+        let local = self.lib.uses_local_sort(self.svc());
         if !cards && !local {
             let (order, rows) = {
                 let rows = self.lib.rows.borrow();
@@ -1887,6 +2111,7 @@ impl App {
         } else {
             self.lib.sorted.set(true);
             self.lib.table.fill(&rows);
+            self.lib.refresh_list_filter();
             self.lib.show_order()
         }
     }
@@ -2390,11 +2615,20 @@ impl App {
             l.yandex_discover_message();
         }
         l.table.translate_headers(language);
-        l.query.set_placeholder_text(Some(&tr(if matches!(self.svc(), SP | YT) {
+        let placeholder = tr(if matches!(self.svc(), SP | YT) {
             "Search or paste a track link…"
         } else {
             "Search songs, artists, albums, playlists..."
-        })));
+        });
+        if l.filtering_list() {
+            if let Some((_, saved_placeholder)) = l.catalog_query.borrow_mut().as_mut() {
+                *saved_placeholder = Some(placeholder.into());
+            }
+            l.query.set_placeholder_text(Some(&tr("Filter loaded songs")));
+            l.refresh_list_filter();
+        } else {
+            l.query.set_placeholder_text(Some(&placeholder));
+        }
         l.left.set_label(&tr("Folder"));
         l.right.set_tooltip_text(Some(&tr("Open files")));
         l.search_button.set_label(&tr("Search"));
@@ -2405,6 +2639,7 @@ impl App {
         self.p.borrow_mut().service = svc;
         self.sync_now();
         let l = &self.lib;
+        l.clear_list_filter();
         l.nd_account.take();
         l.playlist_heading.take();
         l.history.borrow_mut().clear();
@@ -2744,7 +2979,9 @@ impl App {
                 let name = yt_login::name().unwrap_or_default();
                 plain_button(&format!("{} ({name})", tr("Log out")), move || a.yt_log_out())
             } else {
-                plain_button(&tr(entry), move || a.browse(entry))
+                // (it opens a list to choose from, and is no heading)
+                let more = if svc == 2 && entry == "Libraries" { "…" } else { "" };
+                plain_button(&format!("{}{more}", tr(entry)), move || a.browse(entry))
             };
             if matches!(
                 entry,
@@ -2884,33 +3121,16 @@ impl App {
         self.windows[3].show();
         self.windows[3].present();
         let l = &self.lib;
+        if list && l.can_filter_list() {
+            l.begin_list_filter();
+            self.status(&popup::tr(self.language(), LIST_FIND_HINT));
+        } else if list {
+            self.status(&popup::tr(self.language(), "Open a list of songs to search inside it"));
+        } else {
+            l.clear_list_filter();
+        }
         l.query.grab_focus();
         l.query.select_region(0, -1);
-        let songs = !l.cards_mode.get() && !l.rows.borrow().is_empty();
-        l.within.set(list && songs);
-        if list && songs {
-            self.status(&popup::tr(self.language(), LIST_FIND_HINT))
-        } else if list {
-            self.status("Open a list of songs to search inside it")
-        }
-    }
-    /// Selects a matching song in the open list.
-    fn find_within(&self, direction: ListFind) {
-        let l = &self.lib;
-        let words = l.query.text().to_lowercase();
-        let words: Vec<&str> = words.split_whitespace().collect();
-        if words.is_empty() {
-            return;
-        }
-        let hits = list_hits(&l.rows.borrow(), &words);
-        let selected = l.table.selected().first().copied();
-        match list_match_index(&hits, selected, direction) {
-            Some(at) => {
-                l.table.select(hits[at]);
-                self.status(&format!("{} of {} in this list", at + 1, hits.len()))
-            }
-            None => self.status("Nothing in this list matches"),
-        }
     }
     /// Play the song of a link, without leaving the page that is open.
     fn new_mixed_playlist(self: &Rc<Self>, tracks: Vec<Track>) {
@@ -3280,6 +3500,9 @@ impl App {
         });
     }
     fn load_more(self: &Rc<Self>) {
+        if self.lib.filtering_list() {
+            return;
+        }
         let Some(next) = self.lib.next.borrow().clone() else {
             return;
         };
@@ -3313,10 +3536,16 @@ impl App {
     }
     /// Search for what is in the box, for the kind of results that was chosen last.
     fn find(self: &Rc<Self>) {
+        if self.lib.filtering_list() {
+            return self.lib.find_within(ListFind::Next);
+        }
         let tab = self.lib.filter.borrow().clone();
         self.search(if tab.is_empty() { "all" } else { &tab }, false)
     }
     fn search(self: &Rc<Self>, filter: &str, more: bool) {
+        if !more {
+            self.lib.clear_list_filter();
+        }
         let heading = self.lib.title().to_string();
         // (the box may hold something else by the time the end of the results is reached)
         let q = match heading.strip_prefix("Search: ").filter(|_| more) {
@@ -3608,6 +3837,8 @@ impl App {
             return;
         }
         rows.retain(|t| t.kind == "track");
+        let filtered = self.lib.filtering_list();
+        let picked = self.lib.table.selected().first().copied();
         // A song from a search: similar music follows it instead of the other results.
         let similar = rows.len() == 1
             && matches!(self.svc(), YT | SP)
@@ -3617,9 +3848,9 @@ impl App {
         if similar {
             self.play_apart(rows, None);
             self.mix_start()
-        } else if rows.len() == 1 {
+        } else if rows.len() == 1 && (!filtered || picked.is_some()) {
             let wave = self.svc() == YM && self.lib.is_wave();
-            let index = self.lib.table.selected().first().copied().unwrap_or(0);
+            let index = picked.unwrap_or(0);
             let all = self.lib.rows.borrow().clone();
             let i = all.iter().take(index).filter(|t| t.kind == "track").count();
             self.note_page(i, &all);
@@ -3634,7 +3865,7 @@ impl App {
             }
         } else {
             let wave = self.svc() == YM && self.lib.is_wave();
-            let whole = self.lib.selected().is_empty();
+            let whole = !filtered && picked.is_none();
             if whole {
                 self.note_page(0, &rows)
             }
@@ -3842,7 +4073,26 @@ impl App {
             return self.kept_menu(&card.id);
         }
         let mut items: Actions = vec![];
-        if self.lib.next.borrow().is_some() {
+        let a = self.clone();
+        let tr = |text| popup::tr(self.language(), text);
+        let has_rows = self.lib.can_filter_list();
+        if self.lib.filtering_list() {
+            items.push((tr("Clear list filter (Esc)"), Box::new(move || a.lib.clear_list_filter())));
+        } else if has_rows {
+            items.push((tr("Filter this list (Ctrl+F)"), Box::new(move || a.focus_search(true))));
+        }
+        if has_rows && self.lib.table.has_partial_selection() {
+            let a = self.clone();
+            items.push((
+                tr("Invert selection"),
+                Box::new(move || {
+                    if a.lib.can_filter_list() && a.lib.table.has_partial_selection() {
+                        a.lib.table.invert_selection();
+                    }
+                }),
+            ));
+        }
+        if !self.lib.filtering_list() && self.lib.next.borrow().is_some() {
             let a = self.clone();
             items.push(("Load more".into(), Box::new(move || a.load_more())))
         }
@@ -3868,6 +4118,9 @@ impl App {
             let m = built(items);
             let language = self.language();
             self.selection_length_item(&m, &songs, has_song_selection);
+            if has_song_selection {
+                self.export_local_selection_item(&m, &self.windows[3], &songs);
+            }
             if !songs.is_empty() {
                 self.share_items(&m, &songs, has_song_selection);
                 if has_song_selection {
@@ -4273,6 +4526,8 @@ impl App {
                         .or_else(|| row["name"].as_str())
                         .unwrap_or(&id)
                         .to_string();
+                    // (the Plex library that is shown now)
+                    let name = if row["on"] == true { format!("✓ {name}") } else { name };
                     let app = a.clone();
                     let ids = ids.clone();
                     let done = format!("Added to {name}");
@@ -4667,7 +4922,7 @@ impl App {
             if discover {
                 a.show_shelf(i)
             } else {
-                let q = a.lib.query.text().to_string();
+                let q = a.lib.catalog_search_text().to_string();
                 a.yt_find(q, i, false)
             }
         });
@@ -4858,6 +5113,7 @@ impl App {
             entries.push((
                 format!("{label}: {term}"),
                 Box::new(move || {
+                    a.lib.clear_list_filter();
                     a.lib.query.set_text(term);
                     a.lib.query.grab_focus();
                     a.lib.query.select_region(0, -1);

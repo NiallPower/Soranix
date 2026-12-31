@@ -1,11 +1,11 @@
 // Window docking and title-bar dragging.
 use super::*;
-#[derive(Clone, Copy, Debug)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 impl Rect {
     fn shifted(self, (dx, dy): (i32, i32)) -> Self {
@@ -17,7 +17,7 @@ impl Rect {
     fn shares_height(self, other: Self) -> bool {
         (self.y + self.h).min(other.y + other.h) > self.y.max(other.y)
     }
-    fn title_reachable(self, areas: &[Self]) -> bool {
+    pub(super) fn title_reachable(self, areas: &[Self]) -> bool {
         let bottom = self.y + self.h.clamp(1, 28);
         let right = self.x + self.w;
         let max_w = areas.iter().map(|a| a.w).max().unwrap_or(self.w);
@@ -74,7 +74,7 @@ fn group(i: usize, rects: &[(usize, Rect)]) -> Vec<usize> {
     members
 }
 /// The windows that hang below window `i`, directly or in a chain, or stand to its right.
-fn hanging(i: usize, rects: &[(usize, Rect)], below: bool) -> Vec<usize> {
+pub(super) fn hanging(i: usize, rects: &[(usize, Rect)], below: bool) -> Vec<usize> {
     let mut found = vec![i];
     let mut n = 0;
     while n < found.len() {
@@ -209,7 +209,7 @@ const MILK: usize = 103;
 const OTHER: usize = 101;
 impl App {
     /// The window of a number in `rects`.
-    fn docking(&self, i: usize) -> Option<&gtk::Window> {
+    pub(super) fn docking(&self, i: usize) -> Option<&gtk::Window> {
         match i {
             COMMENTS => self.now.comments.get(),
             MILK => self.milk_window(),
@@ -217,7 +217,7 @@ impl App {
             _ => self.windows.get(i),
         }
     }
-    fn rects(&self) -> Vec<(usize, Rect)> {
+    pub(super) fn rects(&self) -> Vec<(usize, Rect)> {
         (0..self.windows.len())
             .chain([COMMENTS, MILK, modern::SMALL])
             .filter_map(|i| Some((i, self.docking(i)?)))
@@ -405,12 +405,9 @@ impl App {
         self.apply_window_shapes()
     }
     /// How high a rolled-up window is. On a skin all have the player's height.
-    fn bar_height(&self, i: usize) -> i32 {
-        if self.p.borrow().classic {
-            ui::BARS[i]
-        } else {
-            28
-        }
+    pub(super) fn bar_height(&self, i: usize) -> i32 {
+        let high = if self.p.borrow().classic { ui::BARS[i] } else { 28 };
+        size::by(high, self.zoom_of(i))
     }
 }
 #[test]

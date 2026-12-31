@@ -468,14 +468,25 @@ fn the_guide_finds_what_people_type() {
         ("add to queue with q", "Add to queue with Q"),
         ("add to front of queue", "Add to front of queue"),
         ("alt+home", "Move a song in the queue"),
+        ("move to top of queue", "Move a song in the queue"),
+        ("move to bottom of queue", "Move a song in the queue"),
+        ("invert selection", "Invert selection"),
         ("selection length", "Selection length"),
         ("open share with s", "Open Share with S"),
         ("copy file path", "Copy file path"),
+        ("copy file paths", "Copy file path"),
         ("open the playlist picker with p", "Open the playlist picker with P"),
         ("add to soranix playlist with e", "Add to the Soranix playlist with E"),
         ("mixed playlist with m", "Add to a mixed playlist with M"),
         ("up next in the playlist", "Show Up Next in the Playlist window"),
         ("show current song", "Show current song"),
+        ("show in playlist", "Show in Playlist"),
+        ("move to end of playlist", "Move songs in the Playlist"),
+        ("select songs from this album", "Select songs from this album"),
+        ("select duplicate songs", "Select duplicate songs"),
+        ("save selection as m3u8", "Save selection as M3U8"),
+        ("copy lyrics", "Copy lyrics"),
+        ("copy cover art", "Copy cover art"),
         ("previous match", "Search inside a playlist"),
         ("mini mode", "Mini mode"),
         ("no sound", "No sound"),
@@ -520,11 +531,86 @@ fn the_guide_finds_translated_menu_names() {
         assert_ne!(label, title);
         assert_eq!(find(&label, language).first().map(|e| e.name), Some(title), "{label}");
         assert_ne!(popup::tr(language, "File path copied"), "File path copied");
+        let label = popup::tr(language, "Copy file paths");
+        assert_ne!(label, "Copy file paths");
+        assert_eq!(find(&label, language).first().map(|e| e.name), Some(title), "{label}");
+        assert_ne!(popup::tr(language, "File paths copied"), "File paths copied");
+
+        let title = "Copy lyrics";
+        let label = popup::tr(language, title);
+        assert_ne!(label, title);
+        assert_eq!(find(&label, language).first().map(|e| e.name), Some(title), "{label}");
+        assert_ne!(popup::tr(language, "Lyrics copied"), "Lyrics copied");
+
+        let title = "Copy cover art";
+        let label = popup::tr(language, title);
+        assert_ne!(label, title);
+        let entry = find(&label, language).first().copied().unwrap();
+        assert_eq!(entry.name, title);
+        assert!(popup::tr(language, &entry.text).contains(&format!("**{label}**")));
+        assert_ne!(popup::tr(language, "Cover art copied"), "Cover art copied");
+
+        let title = "Show in Playlist";
+        let label = popup::tr(language, title);
+        assert_ne!(label, title);
+        let entry = find(&label, language).first().copied().unwrap();
+        assert_eq!(entry.name, title);
+        assert!(popup::tr(language, &entry.text).contains(&format!("**{label}**")));
+
+        let title = "Move songs in the Playlist";
+        let heading = popup::tr(language, title);
+        assert_ne!(heading, title);
+        let entry = find(&heading, language).first().copied().unwrap();
+        assert_eq!(entry.name, title);
+        let text = popup::tr(language, &entry.text);
+        for label in ["Move to start of playlist", "Move to end of playlist"] {
+            let translated = popup::tr(language, label);
+            assert_ne!(translated, label);
+            assert!(text.contains(&format!("**{translated}**")));
+        }
+
+        let title = "Select songs from this album";
+        let label = popup::tr(language, title);
+        assert_ne!(label, title);
+        let entry = find(&label, language).first().copied().unwrap();
+        assert_eq!(entry.name, title);
+        assert!(popup::tr(language, &entry.text).contains(&format!("**{label}**")));
 
         let title = "Selection length";
         let label = popup::tr(language, title);
         assert_ne!(label, title);
         assert_eq!(find(&label, language).first().map(|e| e.name), Some(title), "{label}");
+
+        let title = "Select duplicate songs";
+        let label = popup::tr(language, title);
+        assert_ne!(label, title);
+        let entry = find(&label, language).first().copied().unwrap();
+        assert_eq!(entry.name, title);
+        assert!(popup::tr(language, &entry.text).contains(&format!("**{label}**")));
+
+        let title = "Invert selection";
+        let label = popup::tr(language, title);
+        assert_ne!(label, title);
+        let entry = find(&label, language).first().copied().unwrap();
+        assert_eq!(entry.name, title);
+        assert!(popup::tr(language, &entry.text).contains(&format!("**{label}**")));
+
+        let title = "Move a song in the queue";
+        for label in ["Move to top of queue", "Move to bottom of queue"] {
+            let translated = popup::tr(language, label);
+            assert_ne!(translated, label);
+            let entry = find(&translated, language).first().copied().unwrap();
+            assert_eq!(entry.name, title);
+            assert!(entry.text.lines().any(|line| popup::tr(language, line).contains(&format!("**{translated}**"))));
+        }
+
+        let title = "Save selection as M3U8";
+        let label = popup::tr(language, "Save selection as M3U8…");
+        assert_ne!(label, "Save selection as M3U8…");
+        assert_eq!(find(&label, language).first().map(|e| e.name), Some(title), "{label}");
+        for message in ["Save local playlist (.m3u8)", "Could not save playlist", "Playlist saved"] {
+            assert_ne!(popup::tr(language, message), message);
+        }
     }
 }
 /// The settings, menu items and buttons that the guide names are really called that.

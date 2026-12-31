@@ -794,6 +794,16 @@ impl App {
         let label = format!("Sound output: {}", outputs::label(&cfg.sink));
         sub(&sound, &label, self.output_items(found));
         self.jingle_menu(&sound);
+        let into = popup();
+        for secs in blend::CHOICES {
+            let label = if secs == 0 { "Off".into() } else { format!("{secs} seconds") };
+            self.tick(&into, &label, cfg.blend == secs, move |a| a.cfg.borrow_mut().blend = secs);
+        }
+        sub(
+            &sound,
+            "Blend songs into each other (not Spotify Premium, radio or music videos)",
+            into,
+        );
         let duck = popup();
         for (label, level) in [
             ("Off", 0),
@@ -926,7 +936,7 @@ impl App {
                 if on {
                     a.comments(true)
                 } else {
-                    a.comments_feed.borrow_mut().clear();
+                    a.now.chat.clear_feed();
                     a.milk_comments()
                 }
             },

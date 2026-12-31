@@ -3721,6 +3721,9 @@ impl App {
             self.song_failed("Podcast episodes need Spotify Premium");
             return;
         }
+        if let Some((found, _)) = self.found_ahead(&track) {
+            return self.start(found);
+        }
         let id = self.play_id.get();
         let cached = self.matched(&track.id);
         let sp_id = track.id.clone();
@@ -3751,7 +3754,7 @@ impl App {
         let pick = self.cfg.borrow().sp_picks.get(id).cloned();
         pick.or_else(|| self.catalog.ytm_id(id))
     }
-    fn keep_match(&self, id: String, vid: String) {
+    pub(super) fn keep_match(&self, id: String, vid: String) {
         let mut all = self.catalog.sp_ytm_cache.borrow_mut();
         if all.get(&id) != Some(&vid) {
             all.insert(id, vid);

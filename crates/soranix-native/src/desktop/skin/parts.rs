@@ -2,6 +2,7 @@
 //! letters, windows that aren't rectangles, titles, and which extra pictures a skin has.
 use super::{
     colors::{light, readable, toned, Colors, BLACK, WHITE},
+    ground::Ground,
     picture::{contrast, lum, middle, mix, round, Pic, Rgb},
 };
 use std::collections::{BTreeMap, HashMap};
@@ -286,12 +287,14 @@ pub fn title_tones(
         });
     (on, off.unwrap_or_else(|| toned(dim, bar0, 2.4)))
 }
-/// The titles of the other windows: lit in the window you use, dim in the others.
+/// The titles of the other windows: lit in the window you use, dim in the others. `grounds`: what
+/// is laid under them, when that is known.
 pub fn titles(
     pledit: Option<&Pic>,
     eqmain: Option<&Pic>,
     gen: Option<&Pic>,
     col: &Colors,
+    grounds: Option<&[Ground; 2]>,
 ) -> [Tone; 2] {
     let row = |d: &Pic, y: i32| (0..d.w).map(|x| d.at(x, y)).collect::<Vec<_>>();
     let playlist = |y: i32| {
@@ -299,7 +302,9 @@ pub fn titles(
             pledit?.cut(26, y + 2, 100, 10)?,
             pledit?.cut(127, y + 2, 25, 10)?,
         );
-        ink(&d, &|r| middle(&row(&b, r)))
+        // (words on a plate of their own)
+        let plate = grounds.map(|g| &g[usize::from(y > 0)]).filter(|g| g.ends.is_some());
+        ink(&d, &|r| plate.map_or_else(|| middle(&row(&b, r)), |g| g.rows[r as usize + 2]))
     };
     let equalizer = |y: i32| {
         let d = eqmain?.cut(30, y + 2, 215, 10)?;
@@ -333,7 +338,13 @@ pub fn titles(
         let var = var.sqrt();
         (middle(&all), var, if lines { var } else { (along / n).sqrt() })
     };
-    let ((b1, n1, a1), (b0, n0, a0)) = (bar(0), bar(21));
+    // (what is laid under the words is calm)
+    let bar = |i: usize| match grounds.map(|g| &g[i]) {
+        Some(g) if g.ends.is_some() || g.veil > 0. => (middle(g.under()), 0., 0.),
+        Some(g) => (middle(g.under()), bar([0, 21][i]).1, 0.),
+        None => bar([0, 21][i]),
+    };
+    let ((b1, n1, a1), (b0, n0, a0)) = (bar(0), bar(1));
     let pairs = [
         (playlist(0), playlist(21)),
         (equalizer(134), equalizer(149)),

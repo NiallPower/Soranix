@@ -333,7 +333,7 @@ impl App {
         self.translate_menu(&m);
         show(m);
     }
-    /// How big the player is.
+    /// How big the windows are.
     pub(super) fn size_items(self: &Rc<Self>) -> Menu {
         let sizes = popup();
         let width = self.player_width();
@@ -374,18 +374,7 @@ impl App {
         if self.rolls.borrow().contains_key(&0) {
             self.shade(0);
         }
-        let v = &self.views[0];
-        let old = (v.width_request(), v.height_request());
-        let docked = self.docked(0);
-        self.resize_panel(0, w, 232);
-        if self.is_modern() {
-            return; // (they were moved already)
-        }
-        self.follow(
-            &docked,
-            v.width_request() - old.0,
-            v.height_request() - old.1,
-        );
+        self.size_all(w)
     }
     pub fn mini_mode(&self) {
         let saved = self.mini.take();
@@ -599,16 +588,7 @@ impl App {
         self.corner(&t.title, &t.artist, 4, None);
     }
     pub(super) fn reset_columns(&self) {
-        for (c, width) in self
-            .lib
-            .table
-            .tree
-            .columns()
-            .iter()
-            .zip(ui::Table::COLUMNS)
-        {
-            c.set_fixed_width(width);
-        }
+        self.lib.table.reset_columns();
     }
     pub(super) fn reset_sidebar(&self) {
         self.resize_panel(3, self.library_width, self.views[3].height_request());

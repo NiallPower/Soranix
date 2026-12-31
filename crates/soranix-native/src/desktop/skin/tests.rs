@@ -590,7 +590,7 @@ fn generated_companion_title_ink_reads_on_both_skin_bars() {
     let gen = drawn(155, 86, |_, y| if y < 21 { on } else { off });
     let mut colors = Colors::default();
     colors.set("plNormal", [132, 138, 146]);
-    let tones = super::parts::titles(None, None, Some(&gen), &colors);
+    let tones = super::parts::titles(None, None, Some(&gen), &colors, None);
     for (tone, bar) in tones.into_iter().zip([on, off]) {
         let ink = tone.ink(false);
         assert!(contrast(ink, bar) >= 4.5, "{ink:?} on {bar:?}");
@@ -608,7 +608,7 @@ fn skin_frame_titles_follow_playlist_when_gen_is_truncated() {
         files: Vec::new(),
         pics: [("gen".into(), gen), ("pledit".into(), playlist)].into(),
     };
-    let look = super::look::Look::of(&skin, true);
+    let look = super::look::Look::of(&skin, true, true);
     assert!(look.from_list);
     for tone in look.titles {
         let ink = tone.ink(false);
@@ -1020,20 +1020,217 @@ fn a_title_is_read_and_written_in_the_skins_style() {
     let list = |style: Option<&Style>| {
         let mut p = drawn(280, 186, |_, y| bar(y % 21));
         for (y0, front) in [(0, true), (21, false)].into_iter().filter(|_| style.is_some()) {
-            let (t, above) = style.unwrap().write("PLAYLIST", 100, front).unwrap();
+            let (t, above) = style.unwrap().write("PLAYLIST", 100, front, false).unwrap();
             p.put(&t, 0, 0, t.w, t.h, 26 + (100 - t.w) / 2, y0 + 3 - above)
         }
         p
     };
-    let found = of(Some(&list(Some(&sample)))).unwrap();
+    let found = of(Some(&list(Some(&sample))), true).unwrap();
     assert!((found.top - 3).abs() <= 1 && (7..=9).contains(&found.rows[0].len()), "{found:?}");
     assert!(found.bold, "{found:?}");
     // (the sample is written with the computer's own font, with soft edges: in some fonts its outline
     // is too thin to be seen. The skins' own titles are sharp.)
     assert!(found.edge[0].is_none_or(|c| super::picture::lum(c) < 100.), "{found:?}");
     assert!(super::picture::lum(found.rows[0][3]) > 200., "{found:?}");
-    assert!(found.write("SORANIX NOW PLAYING", 60, true).is_none(), "no room");
-    assert_eq!(of(Some(&list(None))), None, "an empty bar has no style");
+    assert!(found.write("SORANIX NOW PLAYING", 60, true, false).is_none(), "no room");
+    assert!(found.write("SORANIX NOW PLAYING", 60, true, true).unwrap().0.w <= 60);
+    assert_eq!(of(Some(&list(None)), true), None, "an empty bar has no style");
+}
+/// Strokes like those of a word, from `from` to `to`.
+fn stroke(x: i32, y: i32, (from, to): (i32, i32)) -> bool {
+    (from..to).contains(&x) && (4..10).contains(&y) && matches!((x - from) % 7, 0 | 1 | 4)
+}
+#[test]
+fn a_title_lies_on_the_skins_own_piece_without_its_words() {
+    use super::ground::Ground;
+    let (metal, plate, ink) = ([150; 3], [30, 60, 90], [240; 3]);
+    let bar = drawn(25, 14, |_, y| if y == 6 { [250; 3] } else { metal });
+    // Two ribbed ends, eight wide, and a word between them.
+    let piece = |right: i32| {
+        drawn(100, 14, |x, y| match x {
+            _ if x < 8 || x >= 100 - right => [if x.min(99 - x) % 2 == 1 { 200 } else { 60 }; 3],
+            _ if stroke(x, y, (20, 80)) => ink,
+            _ => plate,
+        })
+    };
+    let ground = Ground::of(&bar, Some(&piece(8)), (5, 5, 5));
+    let ends = ground.ends.expect("its two ends");
+    assert_eq!(ends.map(|e| e.w), [8, 8]);
+    assert!(ground.rows.iter().all(|c| *c == plate), "no trace of the word: {:?}", ground.rows);
+    // A drawing with two sides that aren't alike can't be made longer.
+    assert!(Ground::of(&bar, Some(&piece(22)), (5, 5, 5)).ends.is_none());
+    // A word on the bar itself needs no piece.
+    let plain = drawn(100, 14, |x, y| if stroke(x, y, (20, 80)) { ink } else { bar.at(0, y) });
+    assert!(Ground::of(&bar, Some(&plain), (5, 5, 5)).ends.is_none());
+}
+#[test]
+fn no_line_runs_through_a_title() {
+    use super::ground::{middles, place, Ground};
+    let bar = |f: &dyn Fn(i32) -> u8| drawn(25, 14, |_, y| [f(y); 3]);
+    let top = |b: &Pic| place(&[middles(b), middles(b)], 5, 5, true);
+    // Shaded: it stays as it is, and so does the place of the words.
+    let shaded = bar(&|y| 200 - y as u8 * 6);
+    assert_eq!(top(&shaded), 5);
+    assert_eq!(Ground::of(&shaded, None, (5, 5, 5)).veil, 0.);
+    // A line below: the words go up, clear of it, and it isn't touched.
+    let below = bar(&|y| if y == 9 { 10 } else { 170 });
+    assert_eq!(top(&below), 3);
+    assert_eq!(Ground::of(&below, None, (5, 3, 5)).veil, 0.);
+    // Lines everywhere: calm rows under the words.
+    let many = bar(&|y| [20, 160, 160, 90][y as usize % 4]);
+    assert_eq!(top(&many), 5);
+    let ground = Ground::of(&many, None, (5, 5, 5));
+    assert_eq!(ground.veil, 1.);
+    let light = |c: &Rgb| super::picture::lum(*c);
+    let (low, high) = ground.under().iter().map(light).fold((255f64, 0f64), |(a, b), v| (a.min(v), b.max(v)));
+    assert!(high - low <= 60., "{low} to {high}");
+    // A pattern along the bar shines through.
+    let grain = drawn(25, 14, |x, y| [if (x + y) % 5 < 2 { 40 } else { 160 }; 3]);
+    let veil = Ground::of(&grain, None, (5, 5, 5)).veil;
+    assert!(veil > 0. && veil < 1., "{veil}");
+    // A narrow gray line still crosses the letters when most of the bar is nearly flat.
+    let faded = bar(&|y| if y == 7 { 122 } else { 150 });
+    let matte = Ground::of(&faded, None, (5, 5, 5));
+    assert_eq!(matte.under(), &[[150; 3]; 5]);
+    // Keeping the text in the middle also keeps it away from the lower edge.
+    let split = bar(&|y| if y == 5 { 10 } else { 220 });
+    assert_eq!(top(&split), 5);
+    assert_eq!(Ground::of(&split, None, (5, 5, 5)).under(), &[[220; 3]; 5]);
+}
+#[test]
+fn short_lettering_needs_the_same_strokes_on_both_bars() {
+    use crate::desktop::font;
+    let glyphs: Vec<_> = "PLAYLIST".chars().map(|c| font::glyph(c).unwrap()).collect();
+    let make = |repeat: bool| drawn(276, 110, |x, y| {
+        let (x, row) = (x - 43, y % 21);
+        let letter = (0..80).contains(&x) && (6..11).contains(&row)
+            && (y < 21 || repeat)
+            && glyphs.get((x / 10) as usize).is_some_and(|glyph| {
+                let (letter, column) = (row - 6, x % 10 / 2);
+                glyph.split('|').nth(letter as usize).is_some_and(|line| line.as_bytes().get(column as usize) == Some(&b'#'))
+            });
+        if letter { [30; 3] } else { [190; 3] }
+    });
+    let paired = make(true);
+    let style = super::style::of(Some(&paired), true).expect("the same letters on both bars");
+    assert_eq!(style.rows[0].len(), 6);
+    assert!(super::style::of(Some(&paired), false).is_none(), "modern skin");
+    assert!(super::style::of(Some(&make(false)), true).is_none());
+}
+#[test]
+fn an_ornament_is_not_read_as_letters() {
+    // The same from both sides, as tall and as thick as letters.
+    let list = drawn(280, 186, |x, y| {
+        let (x, y) = (x - 26, y % 21);
+        let from = x.min(99 - x);
+        let on = (0..100).contains(&x) && (3..11).contains(&y) && (10..40).contains(&from) && from % 6 < 3;
+        [if on { 230 } else { 40 }; 3]
+    });
+    assert_eq!(super::style::of(Some(&list), true), None);
+}
+/// A gen.bmp with 26 letters like an L, six wide with the free column after them.
+fn lettered(end: Rgb) -> Pic {
+    let (back, ink) = ([20, 30, 40], [240; 3]);
+    drawn(26 * 7 + 20, 110, |x, y| {
+        let r = match y {
+            88..=94 => y - 88,
+            96..=102 => y - 96,
+            _ => return back,
+        };
+        match (x, x % 7) {
+            (0, _) | (_, 0) if x <= 26 * 7 => [255, 0, 255],
+            _ if x > 26 * 7 => end,
+            (_, 6) => [21, 30, 40],
+            (_, 1 | 2) => ink,
+            _ if r == 6 => ink,
+            _ => back,
+        }
+    })
+}
+#[test]
+fn signs_between_the_skins_letters_are_made_of_its_i() {
+    use super::windows::{clear_title, letters, title};
+    let gen = lettered([255, 0, 255]);
+    let l = letters(Some(&gen)).expect("letters");
+    let shown = |text: &str| clear_title(&gen, &l, text, true);
+    let one = shown("IS").unwrap();
+    let two = shown("I'S").unwrap();
+    assert!(two.w > one.w && title(&gen, &l, "I'S", true).is_none());
+    let x = l.on[8].1;
+    assert!(two.solid(x, 0) == 255 && two.solid(x, 5) == 0, "it hangs at the top");
+    assert!(shown("A: B-C, D.").is_some() && shown("What\u{2019}s new\u{2026}").is_some());
+    assert!(shown("50%").is_none(), "digits are left to Soranix's letters");
+    // Between two words the bar itself is seen, not a colour of the letters' own.
+    let words = shown("A B").unwrap();
+    assert!((0..7).all(|y| words.solid(l.on[0].1 + 2, y) == 0));
+}
+#[test]
+fn a_title_that_is_too_long_keeps_its_beginning() {
+    use super::windows::shorten;
+    let wide = |t: &str| t.chars().count() as i32 * 4;
+    assert_eq!(shorten("SORANIX LIBRARY", 60, wide), "SORANIX LIBRARY");
+    assert_eq!(shorten("SORANIX LIBRARY", 40, wide), "SORANIX L\u{2026}");
+    assert_eq!(shorten("SORANIX LIBRARY", 36, wide), "SORANIX\u{2026}", "no space before the dots");
+    assert_eq!(shorten("\u{416}\u{416}\u{416}", 8, wide), "\u{416}\u{2026}");
+    assert_eq!(shorten("ABC", 0, wide), "");
+}
+#[test]
+fn fitting_a_very_long_title_bounds_the_number_of_measurements() {
+    let title = "A\u{416}".repeat(512);
+    let measured = std::cell::Cell::new(0);
+    let fit = super::windows::shorten(&title, 20, |text| {
+        measured.set(measured.get() + 1);
+        text.chars().count() as i32 * 4
+    });
+    assert_eq!(fit, "A\u{416}A\u{416}\u{2026}");
+    assert!(measured.get() <= 16, "{} measurements", measured.get());
+}
+/// At once and twice the skin's size (up to 275 wide, and above).
+#[test]
+fn companion_titles_stay_inside_the_bar_at_both_sizes() {
+    gstreamer::init().unwrap();
+    let mut p = Player::for_tests();
+    p.classic = false;
+    let long = "REMOVE THE SELECTED SONGS FROM THIS PLAYLIST? ".repeat(4);
+    let shot = |p: &Player, title: &str, w: i32, front: bool, pressed: bool| {
+        let mut image = cairo::ImageSurface::create(cairo::Format::Rgb24, w, 80).unwrap();
+        {
+            let c = cairo::Context::new(&image).unwrap();
+            crate::desktop::ui::frame(p, &c, title, (w, 80), [front, pressed]);
+        }
+        let (k, stride) = (if w > 275 { 2 } else { 1 }, image.stride() as usize);
+        let data = image.data().unwrap().to_vec();
+        let (bar, below) = data.split_at(14 * k * stride);
+        let edge = 13 * k * 4;
+        let middle = w as usize * 4 - edge;
+        let corners = bar.chunks_exact(stride).flat_map(|row| [&row[..edge], &row[middle..]].concat());
+        let title = bar.chunks_exact(stride).flat_map(|row| &row[edge..middle]);
+        (corners.collect::<Vec<_>>(), title.copied().collect::<Vec<_>>(), below.to_vec())
+    };
+    for (name, bytes) in [SKINS[0], SKINS[4]] {
+        p.art = dress(bytes, true).unwrap();
+        for w in [120, 275, 276, 401, 550] {
+            for front in [true, false] {
+                for pressed in [false, true] {
+                    let (corners, blank, below) = shot(&p, "", w, front, pressed);
+                    for title in ["UP NEXT 12", "SORANIX COMMENTS", "SORANIX SETTINGS", "SORANIX LIBRARY", &long] {
+                        let (c, words, b) = shot(&p, title, w, front, pressed);
+                        let case = format!("{name} {title} {w} front={front} pressed={pressed}");
+                        assert!(c == corners, "{case}: title touches the corners");
+                        assert!(b == below, "{case}: title spills below the bar");
+                        assert!(words != blank, "{case}: title is missing");
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn words_keep_four_columns_from_the_ends_of_their_plate() {
+    use super::windows::beside;
+    let plate = drawn(25, 20, |_, _| [40; 3]);
+    let end = |calm: i32| drawn(25, 20, move |x, y| if x >= calm && y % 3 == 0 { [220; 3] } else { [40; 3] });
+    assert_eq!([0, 1, 3, 4, 9].map(|n| beside(&end(n), &plate)), [4, 3, 1, 0, 0]);
 }
 #[test]
 fn a_flat_text_picture_has_no_letters() {

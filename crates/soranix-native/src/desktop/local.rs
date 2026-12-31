@@ -175,8 +175,13 @@ pub(super) fn picture(t: &Track) -> Option<Vec<u8>> {
     let own = m.cover.map(|c| c.data);
     own.or_else(|| std::fs::read(&m.folder_cover).ok())
 }
-/// Text files (.lrc, .m3u) from everywhere: UTF-8, UTF-16 with its mark, else Western letters.
+/// Text files (.lrc, .m3u) from everywhere: UTF-8, UTF-16 with its mark, else Windows-1252.
 pub(super) fn text_of(bytes: &[u8]) -> String {
+    // The Windows code page differs from Latin-1 only in this range.
+    const WESTERN: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
     let wide = |b: &[u8], join: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = b.chunks_exact(2).map(|c| join([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
@@ -186,7 +191,13 @@ pub(super) fn text_of(bytes: &[u8]) -> String {
         [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),
         _ => match std::str::from_utf8(bytes) {
             Ok(s) => s.trim_start_matches('\u{feff}').to_owned(),
-            Err(_) => bytes.iter().map(|b| *b as char).collect(),
+            Err(_) => bytes
+                .iter()
+                .map(|&b| match b {
+                    0x80..=0x9f => WESTERN[usize::from(b - 0x80)],
+                    _ => char::from(b),
+                })
+                .collect(),
         },
     }
 }
@@ -197,6 +208,12 @@ pub(super) struct Group {
     pub name: String,
     pub by: String,
     pub songs: Vec<Track>,
+}
+struct Album {
+    id: String,
+    name: String,
+    by: String,
+    rows: Vec<usize>,
 }
 fn plain(s: &str) -> String {
     let words: Vec<_> = s.split_whitespace().collect();
@@ -264,8 +281,9 @@ fn disc_of_name(tag: &str) -> (&str, u32) {
 /// - "Album (Disc 2)", or a folder "CD2" inside the album's: one album, in disc order;
 /// - the same name twice ("Greatest Hits"): told apart by the album artist, without one by the
 ///   songs' artist when a folder's songs all have the same one, else by folder.
-pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
+fn album_groups<'a>(songs: impl IntoIterator<Item = (usize, &'a Track)>) -> Vec<Album> {
     struct Song<'a> {
+        row: usize,
         t: &'a Track,
         name: &'a str,
         disc: u32,
@@ -279,7 +297,7 @@ pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
     let facts = |t: &Track| -> Facts { t.file.as_deref().unwrap_or(&none).clone() };
     let mut order: Vec<String> = vec![];
     let mut folders: HashMap<String, Folder> = HashMap::new();
-    for t in songs {
+    for (row, t) in songs {
         let file = t.uri.to_file_path().unwrap_or_default();
         let mut dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
         let last = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -298,6 +316,7 @@ pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
             }
         });
         f.songs.push(Song {
+            row,
             t,
             name,
             disc: disc.into_iter().find(|n| *n > 0).unwrap_or(1),
@@ -314,12 +333,16 @@ pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
         let Some(folder) = folders.remove(dir) else {
             continue;
         };
-        let tagged: Vec<&str> = folder.songs.iter().map(|s| s.name).collect();
-        let tagged: Vec<&str> = tagged.into_iter().filter(|n| !n.is_empty()).collect();
-        let kinds: HashSet<String> = tagged.iter().map(|n| plain(n)).collect();
-        let most = kinds.len() == 1 && tagged.len() * 2 > folder.songs.len();
+        let tagged: Vec<_> = folder.songs.iter().filter(|s| !s.name.is_empty()).collect();
+        let kinds: HashSet<_> = tagged.iter().map(|s| plain(s.name)).collect();
+        // Repeating a row in the Playlist does not change what most files say.
+        let most = kinds.len() == 1 && {
+            let files: HashSet<_> = folder.songs.iter().map(|s| &s.t.uri).collect();
+            let tagged_files: HashSet<_> = tagged.iter().map(|s| &s.t.uri).collect();
+            tagged_files.len() > files.len() / 2
+        };
         let rest = if most {
-            tagged[0].to_owned()
+            tagged[0].name.to_owned()
         } else {
             folder.name.clone()
         };
@@ -385,17 +408,17 @@ pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
             }
         }
     }
-    let mut all: Vec<Group> = vec![];
+    let mut all: Vec<Album> = vec![];
     for id in ids {
         let Some(mut g) = found.remove(&id) else {
             continue;
         };
         g.songs.sort_by_cached_key(|s| {
-            let track = match facts(s.t).track {
-                0 => 9999,
-                n => n,
-            };
-            (s.disc, track, controls::natural(s.t.uri.path()))
+            let track = facts(s.t).track;
+            let file = s.t.uri.to_file_path().ok();
+            let name = file.as_deref().and_then(Path::file_name)
+                .map_or_else(|| s.t.uri.path().into(), |name| name.to_string_lossy());
+            (s.disc, track == 0, track, controls::natural(&name))
         });
         if g.by.is_empty() {
             let mut names: Vec<&str> = g.songs.iter().map(|s| s.t.artist.as_str()).collect();
@@ -407,16 +430,55 @@ pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
                 _ => "Various Artists".into(),
             }
         }
-        all.push(Group {
+        all.push(Album {
             id,
             name: g.name,
             by: g.by,
-            songs: g.songs.into_iter().map(|s| s.t.clone()).collect(),
+            rows: g.songs.into_iter().map(|s| s.row).collect(),
         })
     }
     all.sort_by_cached_key(|g| (controls::natural(&g.name), controls::natural(&g.by)));
     all
 }
+
+pub(super) fn albums(songs: &[Track]) -> Vec<Group> {
+    album_groups(songs.iter().enumerate())
+        .into_iter()
+        .map(|g| Group {
+            id: g.id,
+            name: g.name,
+            by: g.by,
+            songs: g.rows.into_iter().map(|i| songs[i].clone()).collect(),
+        })
+        .collect()
+}
+
+pub(super) fn playlist_files(songs: &[Track]) -> impl Iterator<Item = (usize, &Track)> {
+    songs.iter().enumerate().filter(|(_, t)| is_playlist_file(t))
+}
+
+fn is_playlist_file(t: &Track) -> bool {
+    t.service == 0 && t.kind == "track" && t.uri.scheme() == "file"
+}
+
+pub(super) fn playlist_album_rows(songs: &[Track], row: usize) -> Option<Vec<usize>> {
+    songs.get(row).filter(|t| is_playlist_file(t))?;
+    let album = album_groups(playlist_files(songs)).into_iter().find(|album| {
+        !album.id.is_empty() && album.rows.len() > 1 && album.rows.contains(&row)
+    })?;
+    Some(album.rows)
+}
+
+pub(super) fn playlist_album_order(songs: &[Track]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..songs.len()).collect();
+    let local_rows = album_groups(playlist_files(songs)).into_iter().flat_map(|g| g.rows);
+    // Use the original slots so streamed songs stay in place, even in a mixed playlist.
+    for ((slot, _), row) in playlist_files(songs).zip(local_rows) {
+        order[slot] = row;
+    }
+    order
+}
+
 fn artists(songs: &[Track]) -> Vec<Group> {
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut all: Vec<Group> = vec![];
@@ -716,6 +778,9 @@ impl App {
     pub(super) fn local_page(self: &Rc<Self>, kind: &str, id: &str) {
         let l = &self.lib;
         l.request_id();
+        let (by, back) = self.cfg.borrow().local_sort;
+        l.sortby.set(by);
+        l.sort_desc.set(back);
         let item = Track {
             kind: kind.into(),
             id: id.into(),
@@ -785,7 +850,7 @@ impl App {
             }
             _ => {
                 let mut rows = l.all.borrow().clone();
-                sort(&mut rows, l.sortby.get(), l.sort_desc.get());
+                sort(&mut rows, by, back);
                 let sub = local_song_count(self.language(), rows.len());
                 l.show_page(rows, "All songs");
                 l.count.set_text(&sub)
@@ -1061,6 +1126,93 @@ mod tests {
         assert_eq!(disc_folder("Discovery"), None);
     }
     #[test]
+    fn playlist_album_sort_keeps_stream_slots_and_the_current_occurrence() {
+        let first = song("Wall/CD1/z.mp3", "First", "Band", "The Wall", nr(0, 1));
+        let mut repeated = first.clone();
+        repeated.title = "First again".into();
+        let tracks = vec![
+            song("Wall/CD2/1.mp3", "Disc two", "Band", "The Wall", nr(0, 1)),
+            Track {
+                service: SP,
+                title: "Service song".into(),
+                ..Track::empty()
+            },
+            song("Wall/CD1/a.mp3", "Second", "Band", "The Wall", nr(0, 2)),
+            first,
+            Track {
+                file: None,
+                ..song("Wall/CD1/bonus.mp3", "Bonus", "Band", "The Wall", nr(0, 0))
+            },
+            Track::stream("https://example.invalid/radio").unwrap(),
+            repeated,
+            song("Ahead/1.mp3", "Another album", "Band", "Ahead", nr(1, 1)),
+        ];
+        let order = playlist_album_order(&tracks);
+        assert_eq!(order, [7, 1, 3, 6, 2, 5, 4, 0]);
+        for shuffle in [false, true] {
+            let mut queue = Queue::default();
+            queue.shuffle = shuffle;
+            queue.replace(tracks.clone());
+            queue.select(6);
+            let upcoming = |q: &Queue| {
+                q.upcoming()
+                    .iter()
+                    .map(|&i| q.tracks[i].title.clone())
+                    .collect::<Vec<_>>()
+            };
+            let before = upcoming(&queue);
+            queue.arrange(&order);
+            assert_eq!(queue.current().unwrap().title, "First again");
+            assert_eq!(queue.index(), Some(3));
+            if shuffle {
+                assert_eq!(upcoming(&queue), before);
+            }
+        }
+    }
+    #[test]
+    fn playlist_album_selection_uses_local_album_occurrences() {
+        let first = song("Hits/CD1/01.mp3", "First", "Band", "Hits", nr(0, 1));
+        let tracks = [
+            song("Hits/CD2/02.mp3", "Second", "Band", "Hits (Disc 2)", nr(0, 2)),
+            Track { service: SP, ..first.clone() },
+            song("Other Hits/01.mp3", "First", "Other Band", "Hits", nr(1, 1)),
+            first.clone(),
+            Track::stream("https://example.invalid/radio").unwrap(),
+            first,
+            song("Hits/CD2/03.mp3", "Bonus", "Band", "", nr(0, 3)),
+        ];
+        for row in [0, 3, 5, 6] {
+            assert_eq!(playlist_album_rows(&tracks, row).as_deref(), Some(&[3, 5, 0, 6][..]));
+        }
+        for row in [1, 2, 4, tracks.len()] {
+            assert_eq!(playlist_album_rows(&tracks, row), None);
+        }
+    }
+    #[test]
+    fn repeated_rows_do_not_change_an_untagged_songs_album() {
+        let untagged = song("CD Rip/03.mp3", "Third", "Band", "", nr(1, 3));
+        let tracks = [
+            untagged.clone(),
+            song("CD Rip/01.mp3", "First", "Band", "Live Set", nr(1, 1)),
+            untagged,
+            song("CD Rip/02.mp3", "Second", "Band", "Live Set", nr(1, 2)),
+        ];
+        assert_eq!(playlist_album_rows(&tracks, 0).as_deref(), Some(&[1, 3, 0, 2][..]));
+        assert_eq!(playlist_album_order(&tracks), [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn album_tracks_without_numbers_follow_filenames_across_folders() {
+        let tracks = [
+            song("Wall/10.mp3", "Ten", "Band", "The Wall", nr(1, 0)),
+            song("Wall/CD1/02.mp3", "Two", "Band", "The Wall", nr(0, 0)),
+            song("Wall/CD1/99.mp3", "Tagged", "Band", "The Wall", nr(0, 1)),
+            song("Wall/CD2/01.mp3", "Disc two", "Band", "The Wall", nr(0, 0)),
+        ];
+        assert_eq!(playlist_album_order(&tracks), [2, 1, 0, 3]);
+        assert_eq!(list(&tracks), [row("The Wall", "Band", "Tagged Two Ten Disc two")]);
+    }
+    #[test]
     fn album_names_that_start_like_disc_folders_are_kept() {
         let songs = [
             song("CD2Go/01.mp3", "One", "Artist", "", nr(0, 1)),
@@ -1149,6 +1301,12 @@ mod tests {
         assert_eq!(by(1, false), ["Zebra", "Apple", "Mango"]);
         assert_eq!(by(2, true), ["Mango", "Apple", "Zebra"]);
         assert_eq!(by(4, false), ["Mango", "Zebra", "Apple"]);
+    }
+    #[test]
+    fn old_windows_text_keeps_punctuation_in_paths_and_lyrics() {
+        assert_eq!(text_of(b"Caf\xe9 \x96 Andr\xe9.flac"), "Café – André.flac");
+        assert_eq!(text_of(b"[00:00] \x93Don\x92t go\x85\x94"), "[00:00] “Don’t go…”");
+        assert_eq!(text_of("Café – André.flac".as_bytes()), "Café – André.flac");
     }
     #[test]
     fn old_text_files_are_readable() {

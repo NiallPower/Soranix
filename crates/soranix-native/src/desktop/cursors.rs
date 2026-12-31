@@ -102,7 +102,7 @@ impl App {
         }
         let (x, y) = match i {
             0 => self.on_player(at),
-            _ => ((at.0 / 2.).floor() as i32, (at.1 / 2.).floor() as i32),
+            _ => self.on_skin(i, at),
         };
         let button = if i == 0 { self.button_here(0, x, y) } else { self.bar_at(i, x, y) };
         let small = i == 0 && (self.p.borrow().shaded || self.p.borrow().mini_bar());

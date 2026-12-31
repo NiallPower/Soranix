@@ -286,6 +286,11 @@ impl Filter {
         } else {
             1.
         };
+        // A broken file can hold samples that are no numbers. The filters and the limiter would
+        // remember one for good, and the rest of the song would be silent.
+        for s in samples.iter_mut().filter(|s| !s.is_finite()) {
+            *s = 0.
+        }
         for (b, &[b0, b1, b2, a1, a2]) in self.bands.iter().enumerate() {
             for ch in 0..n {
                 let m = &mut self.memory[b * n + ch];
@@ -435,6 +440,26 @@ mod tests {
                 assert!(s.iter().all(|v| v.is_finite()), "{rate} Hz, {db} dB");
                 let peak = s[s.len() / 2..].iter().fold(0f32, |t, v| t.max(v.abs()));
                 assert!((0.005..1.3).contains(&peak), "{rate} Hz, {db} dB: {peak}");
+            }
+        }
+    }
+    #[test]
+    fn a_broken_sample_does_not_silence_the_song() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // (with bands, and with the preamp alone)
+            for gains in [[6.; 11], std::array::from_fn(|i| if i == 0 { 6. } else { 0. })] {
+                let mut f = Filter::default();
+                let sine = |i: usize| ((2. * PI * 440. * i as f64 / 44100.).sin() * 0.1) as f32;
+                let mut first: Vec<f32> = (0..4410).map(sine).collect();
+                first[2000] = bad;
+                let mut then: Vec<f32> = (0..4410).map(sine).collect();
+                for part in [&mut first, &mut then] {
+                    assert!(!f.idle(tone(gains), 44100, 1));
+                    f.run(part)
+                }
+                assert!(first.iter().chain(&then).all(|v| v.is_finite()), "{bad}");
+                let peak = then.iter().fold(0f32, |t, v| t.max(v.abs()));
+                assert!(peak > 0.1, "{bad}: {peak}");
             }
         }
     }

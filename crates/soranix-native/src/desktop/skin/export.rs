@@ -49,7 +49,7 @@ fn export(file: &Path, out: &Path) -> Result<(), String> {
     }
     let skin = read::read(&bytes, classic_file(), true)?;
     save(&twice(&shot(&skin)), &dir.join("browser.png"));
-    let look = Look::of(&skin, true);
+    let look = Look::of(&skin, true, true);
     let own = skin.pic("gen").is_some_and(|g| g.reaches(155, 86));
     let mut all = json!({
         "name": name,

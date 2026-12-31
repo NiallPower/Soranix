@@ -1,5 +1,8 @@
 use super::*;
 use gtk::{cairo, CellRendererText, ListStore, ScrolledWindow, TreeView, TreeViewColumn};
+#[cfg(test)]
+mod table_tests;
+
 pub struct Table {
     pub tree: TreeView,
     pub scroll: ScrolledWindow,
@@ -58,11 +61,11 @@ pub fn duration(ms: u64) -> String {
     }
 }
 impl Table {
-    /// The library's columns. Together they fit in it at its smallest.
-    pub const COLUMNS: [i32; 5] = [72, 100, 100, 76, 60];
+    /// Leave most of the narrow Library to the song and the artist.
+    const COLUMNS: [i32; 7] = [60, 86, 86, 49, 58, 44, Self::DATE];
+    const MIN_COLUMNS: [i32; 7] = [60, 52, 52, 44, 58, 44, Self::DATE];
     const YEAR: i32 = 5;
     const YEAR_VALUE: u32 = 7;
-    /// A whole date fits, and all the columns together still fit the narrowest library.
     const DATE: i32 = 92;
     const ADDED: i32 = 6;
     const ADDED_VALUE: u32 = 8;
@@ -85,15 +88,11 @@ impl Table {
         let widths = if full {
             Self::COLUMNS
         } else {
-            [22, 356, 0, 0, 74]
+            [22, 356, 0, 0, 74, 0, 0]
         };
         for (i, name) in Self::HEADERS.iter().enumerate() {
             let extra = i as i32 >= Self::YEAR;
-            let width = widths.get(i).copied().unwrap_or(if full {
-                if i as i32 == Self::YEAR { 64 } else { Self::DATE }
-            } else {
-                0
-            });
+            let width = widths[i];
             if width == 0 {
                 continue;
             }
@@ -149,7 +148,10 @@ impl Table {
             }
             col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
             col.set_fixed_width(width);
-            col.set_resizable(full && !extra);
+            if full {
+                col.set_min_width(Self::MIN_COLUMNS[i]);
+                col.set_resizable(true);
+            }
             col.set_visible(!extra);
             if i == 1 || (full && (i == 2 || i == 3)) {
                 col.set_expand(true)
@@ -159,12 +161,28 @@ impl Table {
         // The numbers need their room again once the list has the window's font.
         let list = model.clone();
         tree.connect_style_updated(move |tree| {
-            Self::fit_numbers(tree, full, list.iter_n_children(None) as usize)
+            Self::fit_numbers(tree, full, list.iter_n_children(None) as usize);
+            if full {
+                for (i, sample) in [(4, "0:00:00"), (Self::ADDED, "0000-00-00")] {
+                    let text = tree.create_pango_layout(Some(sample)).pixel_size().0;
+                    if let Some(col) = tree.column(i) {
+                        col.set_min_width((text + 10).max(Self::MIN_COLUMNS[i as usize]));
+                    }
+                }
+            }
         });
         // Every row is as high as the first one, so long lists need no measuring.
         tree.set_fixed_height_mode(true);
         let scroll = ui::scroller();
-        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        // With Never, GTK adds the columns' widths to the window's minimum width.
+        // Keep the Library's header, rows and bars together in a scrollable viewport.
+        let across = if full {
+            scroll.set_overlay_scrolling(false);
+            gtk::PolicyType::Automatic
+        } else {
+            gtk::PolicyType::Never
+        };
+        scroll.set_policy(across, gtk::PolicyType::Automatic);
         scroll.add(&tree);
         Self {
             tree,
@@ -271,17 +289,27 @@ impl Table {
             column.set_title(&popup::tr(language, name));
         }
     }
+    pub(super) fn reset_columns(&self) {
+        for (col, width) in self.tree.columns().iter().zip(Self::COLUMNS) {
+            col.set_fixed_width(width);
+        }
+        let across = self.scroll.hadjustment();
+        across.set_value(across.lower());
+    }
     /// Room for the highest number in front of the rows.
     fn fit_numbers(tree: &TreeView, full: bool, rows: usize) {
         let widest = "0".repeat(rows.to_string().len()) + if full { "" } else { "." };
         let text = tree.create_pango_layout(Some(&widest)).pixel_size().0;
         let least = if full { 32 + text + 12 } else { text + 8 };
         if let Some(col) = tree.column(0) {
-            let width = least.max(if full { 72 } else { 22 });
-            // (a wider one is the user's own choice)
-            if col.fixed_width() < width || (!full && col.fixed_width() != width) {
+            if full {
+                col.set_min_width(least.max(Self::MIN_COLUMNS[0]));
+                return;
+            }
+            let width = least.max(22);
+            if col.fixed_width() != width {
                 // (GTK does not take the room from the title, which has what is left over)
-                if let Some(title) = tree.column(1).filter(|_| !full) {
+                if let Some(title) = tree.column(1) {
                     title.set_fixed_width((title.fixed_width() + col.fixed_width() - width).max(1))
                 }
                 col.set_fixed_width(width)
@@ -319,8 +347,8 @@ impl Table {
             return;
         }
         // For a whole new list it is faster to work on the model while nothing shows it.
-        let swap = gone + new.len() > 200;
-        if swap {
+        let view = (gone + new.len() > 200).then(|| self.tree.model()).flatten();
+        if view.is_some() {
             self.tree.set_model(gtk::TreeModel::NONE);
         }
         if gone == shown.len() {
@@ -336,8 +364,8 @@ impl Table {
         for (i, row) in new.iter().enumerate() {
             self.write_row(row, date.get(row.added), top + i, None);
         }
-        if swap {
-            self.tree.set_model(Some(&self.model));
+        if let Some(model) = view {
+            self.tree.set_model(Some(&model));
         }
         *shown = rows;
     }
@@ -375,6 +403,14 @@ impl Table {
             self.tree.queue_draw()
         }
     }
+    /// The playlist's columns, for a list that is `z` times as big as in Medium.
+    pub(super) fn zoom(&self, z: f64) {
+        let columns = [0, 1, 2].map(|i| self.tree.column(i));
+        if let [Some(numbers), Some(title), Some(time)] = columns {
+            time.set_fixed_width(size::by(74, z));
+            title.set_fixed_width((size::by(378, z) - numbers.fixed_width()).max(1))
+        }
+    }
     pub(super) fn wear_like(&self, other: &Table) {
         self.scroll.set_policy(gtk::PolicyType::Never, other.scroll.vscrollbar_policy());
         self.set_tint(other.tint.borrow().clone());
@@ -387,18 +423,69 @@ impl Table {
             self.tree.queue_draw()
         }
     }
+    /// Hide rows in the view while keeping the original model, including its pictures.
+    pub(super) fn show_matching(&self, matches: Option<&[usize]>) {
+        if let Some(matches) = matches {
+            let mut visible = vec![false; self.model.iter_n_children(None) as usize];
+            for &index in matches {
+                visible[index] = true;
+            }
+            let filter = gtk::TreeModelFilter::new(&self.model, None);
+            filter.set_visible_func(move |model, iter| {
+                model.path(iter).and_then(|p| p.indices().first().copied())
+                    .is_some_and(|i| visible.get(i as usize) == Some(&true))
+            });
+            self.tree.set_model(Some(&filter));
+        } else if self.tree.model().is_some_and(|model| model.is::<gtk::TreeModelFilter>()) {
+            self.tree.set_model(Some(&self.model));
+        }
+    }
+    /// Convert a row in the view to its position in the backing list.
+    pub(super) fn row_index(&self, path: &gtk::TreePath) -> Option<usize> {
+        if let Some(filter) = self.tree.model().and_downcast::<gtk::TreeModelFilter>() {
+            return filter.convert_path_to_child_path(path)?.indices().first().and_then(|&i| i.try_into().ok());
+        }
+        path.indices().first().and_then(|&i| i.try_into().ok())
+    }
+    pub(super) fn row_path(&self, index: usize) -> Option<gtk::TreePath> {
+        let path = gtk::TreePath::from_indicesv(&[index as i32]);
+        if let Some(filter) = self.tree.model().and_downcast::<gtk::TreeModelFilter>() {
+            return filter.convert_child_path_to_path(&path);
+        }
+        Some(path)
+    }
     pub fn selected(&self) -> Vec<usize> {
         self.tree
             .selection()
             .selected_rows()
             .0
             .iter()
-            .filter_map(|p| p.indices().first().map(|i| *i as usize))
+            .filter_map(|p| self.row_index(p))
             .collect()
     }
+    pub(super) fn has_partial_selection(&self) -> bool {
+        let count = self.tree.selection().count_selected_rows();
+        count > 0 && self.tree.model().is_some_and(|model| count < model.iter_n_children(None))
+    }
+    pub(super) fn invert_selection(&self) {
+        let selection = self.tree.selection();
+        // Use the view's paths so the selection only considers rows shown by a filter.
+        let (picked, _) = selection.selected_rows();
+        selection.select_all();
+        for path in picked {
+            selection.unselect_path(&path);
+        }
+    }
+    pub(super) fn select_rows(&self, rows: impl IntoIterator<Item = usize>) {
+        let selection = self.tree.selection();
+        selection.unselect_all();
+        for path in rows.into_iter().filter_map(|row| self.row_path(row)) {
+            selection.select_path(&path);
+        }
+    }
     pub fn select(&self, i: usize) {
+        let Some(path) = self.row_path(i) else { return };
         self.tree.selection().unselect_all();
-        let path = gtk::TreePath::from_indicesv(&[i as i32]);
         self.tree.selection().select_path(&path);
         self.tree
             .scroll_to_cell(Some(&path), TreeViewColumn::NONE, false, 0., 0.)
@@ -584,6 +671,7 @@ pub fn built(actions: Vec<(String, Box<dyn Fn()>)>) -> gtk::Menu {
 pub type Actions = Vec<(String, Box<dyn Fn()>)>;
 /// How high the title bars of the windows are, rolled up too.
 pub(super) const BARS: [i32; 7] = [28, 40, 30, 26, 28, 26, 26];
+pub(super) const FALLBACK_FRAME_SIDES: (i32, i32) = (11, 8);
 /// `front`: it is the window in use; `close`: its X is held down.
 pub fn frame(
     p: &Player,
@@ -609,10 +697,11 @@ pub fn frame(
     let wf = w as f64;
     let hf = h as f64;
     // Outer body fill (titlebar + rails + bottom bar)
+    let (left, right) = FALLBACK_FRAME_SIDES;
     c.set_source_rgb(pr, pg, pb);
     c.rectangle(0., 0., wf, 20.);
-    c.rectangle(0., 20., 11., (hf - 34.).max(0.));
-    c.rectangle(wf - 8., 20., 8., (hf - 34.).max(0.));
+    c.rectangle(0., 20., f64::from(left), (hf - 34.).max(0.));
+    c.rectangle(wf - f64::from(right), 20., f64::from(right), (hf - 34.).max(0.));
     c.rectangle(0., hf - 14., wf, 14.);
     let _ = c.fill();
     // Titlebar subtle gradient
@@ -907,6 +996,7 @@ impl App {
             }
             css.push_str(&own)
         }
+        css.push_str(&size::css(self.zoom.get(), !p.classic));
         if let Some(f) = font::text_font() {
             css = f.wear(&css)
         }
@@ -932,7 +1022,9 @@ impl App {
         self.playlist.scroll.set_policy(gtk::PolicyType::Never, bar);
         drop(p);
         self.playlist.set_tint(tint);
+        self.playlist.zoom(self.zoom.get());
         if let Some(up) = self.up_next.get() {
+            up.table.zoom(self.zoom.get());
             up.table.wear_like(&self.playlist);
             up.caption(self.language());
         }
@@ -950,6 +1042,7 @@ impl App {
     }
     pub fn layout(&self, restore: bool) {
         if !restore {
+            self.set_zoom(1.);
             self.rolls.borrow_mut().clear();
             self.p.borrow_mut().shaded = false;
             self.panels.borrow()[&0].grip.show();
@@ -1006,6 +1099,11 @@ impl App {
             };
             let screen = area_at(l, t, sw, sh);
             self.resize_panel_on(i, sw, sh, screen);
+            if i == 4 {
+                let (w, h) = self.eq_size();
+                self.views[4].set_size_request(w, h);
+                self.windows[4].resize(w, h)
+            }
             let (width, height) = (
                 self.views[i].width_request(),
                 self.views[i].height_request(),
@@ -1247,24 +1345,45 @@ impl App {
                     picked: 0,
                     list_total: None,
                 };
+                let z = a.zoom_of(i);
+                let (wide, high) = (size::by(width, 1. / z), size::by(height, 1. / z));
                 let frame = |c: &cairo::Context, title: &str| {
                     let now = state[0] as i32 + 2 * close as i32;
                     let key = [width, height, p.look, now];
                     let mut kept = kept.borrow_mut();
                     if kept.as_ref().is_none_or(|k| k.0 != key) {
                         let alpha = cairo::Content::ColorAlpha;
-                        let new = c.target().create_similar(alpha, width, height);
+                        // (a skin's frame is made of pieces: scaled one by one they would
+                        // end between two pixels and leave lines)
+                        let whole = !p.classic && z != 1.;
+                        let (w, h) = if whole { (wide, high) } else { (width, height) };
+                        let new = c.target().create_similar(alpha, w, h);
                         let Ok(new) = new else {
-                            return ui::frame(&p, c, title, (width, height), state);
+                            let _ = c.save();
+                            c.scale(z, z);
+                            ui::frame(&p, c, title, (wide, high), state);
+                            let _ = c.restore();
+                            return;
                         };
                         if let Ok(c) = cairo::Context::new(&new) {
-                            ui::frame(&p, &c, title, (width, height), state)
+                            if !whole {
+                                c.scale(z, z)
+                            }
+                            ui::frame(&p, &c, title, (wide, high), state)
                         }
                         *kept = Some((key, new));
                     }
                     if let Some((_, frame)) = kept.as_ref() {
+                        let _ = c.save();
+                        if !p.classic && z != 1. {
+                            c.scale(z, z)
+                        }
                         let _ = c.set_source_surface(frame, 0., 0.);
+                        if z > 1. {
+                            c.source().set_filter(cairo::Filter::Nearest)
+                        }
                         let _ = c.paint();
+                        let _ = c.restore();
                     }
                 };
                 let _ = c.save();
@@ -1284,14 +1403,20 @@ impl App {
                         seen.picked = picked.iter().filter_map(|i| songs.get(*i))
                             .map(|t| t.dur).fold(0, u64::saturating_add);
                         seen.list_total = a.up_next_duration();
-                        skin::playlist(&p, c, width / 2, height.max(222) / 2 - 38, seen)
+                        c.scale(z, z);
+                        skin::playlist(&p, c, wide / 2, high.max(222) / 2 - 38, seen)
                     }
                     3 => frame(c, "SORANIX LIBRARY"),
-                    4 => skin::equalizer(&p, c, seen),
+                    4 => {
+                        c.scale(z, z);
+                        skin::equalizer(&p, c, seen)
+                    }
                     6 => frame(c, "SORANIX NOW PLAYING"),
                     _ => {
-                        frame(c, "VISUALIZER");
-                        a.draw_visual(&p, c, width, height);
+                        // (in a skin all the windows are named the same way)
+                        frame(c, if p.classic { "VISUALIZER" } else { "SORANIX VISUALIZER" });
+                        c.scale(z, z);
+                        a.draw_visual(&p, c, wide, high);
                     }
                 }
                 let _ = c.restore();
@@ -1301,7 +1426,10 @@ impl App {
                     // (a skin's frame has its own marks in the corner)
                     && (p.classic || (i != 0 && p.art.look.bottom.is_none()))
                 {
-                    resize::draw_grip(&p, c, width, height);
+                    let small = z.min(1.);
+                    c.translate(width as f64, height as f64);
+                    c.scale(small, small);
+                    resize::draw_grip(&p, c, 0, 0);
                 }
                 glib::Propagation::Stop
             });
@@ -1319,11 +1447,13 @@ impl App {
                 5 => {
                     for (j, label) in ["PREV", "NEXT", "RANDOM"].iter().enumerate() {
                         let a = self.clone();
+                        let b = button(label, move || {
+                            a.cycle_visual(j);
+                        });
+                        b.style_context().add_class("visual-key");
                         put(
                             &fixed,
-                            &button(label, move || {
-                                a.cycle_visual(j);
-                            }),
+                            &b,
                             14 + j as i32 * 61,
                             276,
                             if j == 2 { 80 } else { 56 },
@@ -1351,10 +1481,10 @@ impl App {
                 let scale = if i == 0 {
                     550. / a.views[0].width_request() as f64
                 } else {
-                    1.
+                    1. / a.zoom_of(i)
                 };
                 let (x, y) = ((x * scale) as i32, (y * scale) as i32);
-                let w = &a.windows[i];
+                let wide = if i == 0 { 550 } else { size::by(a.windows[i].size().0, scale) };
                 if i == 0 && y >= 28 && a.p.borrow().mini_bar() {
                     a.mini_press(e, x / 2, y / 2);
                     return glib::Propagation::Stop;
@@ -1369,7 +1499,7 @@ impl App {
                     } else if i == 0 && (222..=532).contains(&x) && (42..=78).contains(&y) {
                         let row = a.p.borrow().queue.index();
                         match row {
-                            Some(row) => a.song_menu(vec![row], true),
+                            Some(row) => a.song_menu(vec![row], controls::SongMenuSource::PlayingOrder),
                             None => a.menu(),
                         }
                     } else {
@@ -1424,8 +1554,7 @@ impl App {
                     }
                 }
                 if y < BARS[i] {
-                    if x > (if i == 0 { 550 } else { w.size().0 })
-                        - if matches!(i, 3 | 5 | 6) { 22 } else { 24 }
+                    if x > wide - if matches!(i, 3 | 5 | 6) { 22 } else { 24 }
                     {
                         if i == 0 {
                             a.close_player()
@@ -1456,7 +1585,7 @@ impl App {
                             }
                         }
                     } else if i == 0 && x >= 506
-                        || matches!(i, 2 | 4) && x > w.size().0 - 50
+                        || matches!(i, 2 | 4) && x > wide - 50
                         || e.event_type() == gtk::gdk::EventType::DoubleButtonPress
                     {
                         a.drag.take();
@@ -1503,7 +1632,7 @@ impl App {
                 let z = if i == 0 {
                     275. / a.views[0].width_request() as f64
                 } else {
-                    0.5
+                    0.5 / a.zoom_of(i)
                 };
                 let (x, y) = e.position();
                 let grab = a.grab_at(i, (x * z) as i32, (y * z) as i32);
@@ -1545,12 +1674,9 @@ impl App {
                     if a.modern_place(0).is_some() {
                         return false;
                     }
-                    let text = match a.button_here(0, x, y) {
-                        controls::Button::Minimize => "Minimize",
-                        controls::Button::Mini => "Mini mode (Ctrl+M)",
-                        _ => "",
-                    };
-                    if !text.is_empty() {
+                    let (mini, rolled) = (a.mini.borrow().is_some(), a.p.borrow().shaded);
+                    if let Some(act) = controls::bar_act(a.button_here(0, x, y), mini) {
+                        let text = act.says(mini, rolled);
                         tip.set_text(Some(&popup::tr(a.language(), text)));
                         return true;
                     }
@@ -1597,7 +1723,7 @@ impl App {
                 let z = if i == 0 {
                     275. / a.views[0].width_request() as f64
                 } else {
-                    0.5
+                    0.5 / a.zoom_of(i)
                 };
                 let (x, y) = ((x * z).floor() as i32, (y * z).floor() as i32);
                 if !a.button_drag(i, x, y) {
@@ -1643,7 +1769,7 @@ impl App {
                 picked.unselect_all();
                 picked.select_path(&path)
             }
-            a.song_menu(a.playlist.selected(), false);
+            a.song_menu(a.playlist.selected(), controls::SongMenuSource::Playlist);
             glib::Propagation::Stop
         });
     }
@@ -1686,6 +1812,7 @@ impl App {
     }
     pub(super) fn seek_to(self: &Rc<Self>, f: f64) {
         let f = f.clamp(0., 1.);
+        self.end_blend();
         self.forget_goal();
         let paused_to = {
             let p = self.p.borrow();
@@ -1867,7 +1994,7 @@ impl App {
         let song = (39..=143).contains(&x) && y < 30;
         match (e.button(), row) {
             (1, _) => {}
-            (3, Some(row)) if song => return self.song_menu(vec![row], true),
+            (3, Some(row)) if song => return self.song_menu(vec![row], controls::SongMenuSource::PlayingOrder),
             (3, _) => return self.menu(),
             _ => return,
         }
@@ -1959,10 +2086,14 @@ impl App {
             }
             return;
         }
-        if i == 2 && y >= self.views[2].height_request() / 2 - 38 {
+        let (list_wide, list_high) = (
+            self.skin_x(2, self.views[2].width_request()),
+            self.skin_x(2, self.views[2].height_request()),
+        );
+        if i == 2 && y >= list_high - 38 {
             if self.p.borrow().classic {
-                let w = self.views[2].width_request() / 2;
-                let dy = y - (self.views[2].height_request() / 2 - 38);
+                let w = list_wide;
+                let dy = y - (list_high - 38);
                 if (10..=27).contains(&dy) {
                     match x {
                         38..=58 if self.up_next_on() => self.remove_selected(),
@@ -1981,11 +2112,11 @@ impl App {
                 return;
             }
             let x = if x >= 125 {
-                x - (self.views[2].width_request() / 2 - 275)
+                x - (list_wide - 275)
             } else {
                 x
             };
-            let dy = y - (self.views[2].height_request() / 2 - 38);
+            let dy = y - (list_high - 38);
             if dy < 6 {
                 return;
             }
@@ -2062,15 +2193,7 @@ impl App {
             ],
             // INV SEL, SEL ZERO, SEL ALL
             2 => &[
-                ("Turn the selection round", |a| {
-                    let table = a.playlist_table();
-                    let (tree, picked) = (&table.tree, table.selected());
-                    let s = tree.selection();
-                    s.select_all();
-                    for i in picked {
-                        s.unselect_path(&gtk::TreePath::from_indicesv(&[i as i32]))
-                    }
-                }),
+                ("Turn the selection round", |a| a.playlist_table().invert_selection()),
                 ("Select none", |a| a.playlist_table().tree.selection().unselect_all()),
                 ("Select all", |a| a.playlist_table().tree.selection().select_all()),
             ],
@@ -2091,17 +2214,18 @@ impl App {
                 ("List options", |a| a.list_menu()),
             ],
         };
+        let z = self.zoom_of(2);
         let m = gtk::Menu::new();
         m.set_widget_name("skin-strip");
         m.set_reserve_toggle_size(false);
         for (row, &(label, act)) in does.iter().enumerate() {
             let item = drawn_item();
-            item.set_size_request(50, 36);
+            item.set_size_request(size::by(50, z), size::by(36, z));
             item.set_tooltip_text(Some(&popup::tr(self.language(), label)));
             item.connect_draw(move |item, c| {
                 let lit = item.state_flags().contains(gtk::StateFlags::PRELIGHT);
                 bars::with(|p| {
-                    c.scale(2., 2.);
+                    c.scale(2. * z, 2. * z);
                     skin::paint::strip(p, c, which, row, lit)
                 });
                 glib::Propagation::Stop
@@ -2119,7 +2243,7 @@ impl App {
             m.append(&item)
         }
         m.show_all();
-        let (w, h) = (self.views[2].width_request(), self.views[2].height_request());
+        let [w, h] = [self.views[2].width_request(), self.views[2].height_request()].map(|n| size::by(n, 1. / z));
         let own = self.p.borrow().classic;
         let strip = &skin::STRIPS[which];
         let x = match own {
@@ -2131,7 +2255,8 @@ impl App {
             return;
         };
         // Its lowest button lies over the one that opened it.
-        let spot = gtk::gdk::Rectangle::new(x - 6, h - if own { 22 } else { 25 }, 50, 1);
+        let [x, y, wide] = [x - 6, h - if own { 22 } else { 25 }, 50].map(|n| size::by(n, z));
+        let spot = gtk::gdk::Rectangle::new(x, y, wide, 1);
         let from = gtk::gdk::Gravity::NorthWest;
         m.popup_at_rect(&win, &spot, from, gtk::gdk::Gravity::SouthWest, None);
     }
@@ -2335,8 +2460,7 @@ pub fn classic_button(b: &gtk::Button) {
         if skinned == Some(true) {
             return glib::Propagation::Stop;
         }
-        let w = b.allocated_width();
-        let h = b.allocated_height();
+        let (w, h) = button_scaled(b, c);
         let flags = b.state_flags();
         let down = flags.contains(gtk::StateFlags::ACTIVE);
         let lit = matches!(b.widget_name().as_str(), "now-lit" | "active") || down;
@@ -2441,9 +2565,20 @@ pub fn classic_button(b: &gtk::Button) {
     });
 }
 
+/// The room a button is drawn in. Those of the visualizer, 22 high in Medium, are drawn as big
+/// as the window.
+fn button_scaled(b: &gtk::Button, c: &cairo::Context) -> (i32, i32) {
+    let (w, h) = (b.allocated_width(), b.allocated_height());
+    if h == 22 || !b.style_context().has_class("visual-key") {
+        return (w, h);
+    }
+    let z = h as f64 / 22.;
+    c.scale(z, z);
+    (size::by(w, 1. / z), 22)
+}
 /// The same button on a skin: the skin's own, with its words in the middle.
 pub(super) fn skinned_button(p: &Player, b: &gtk::Button, c: &cairo::Context) -> bool {
-    let (w, h) = (b.allocated_width(), b.allocated_height());
+    let (w, h) = button_scaled(b, c);
     let flags = b.state_flags();
     let down = flags.contains(gtk::StateFlags::ACTIVE);
     let lit = matches!(b.widget_name().as_str(), "now-lit" | "active");
@@ -2650,5 +2785,5 @@ fn a_whole_date_and_its_heading_fit_their_column() {
         let name = popup::tr(language, "Date added");
         assert!(width(&format!("<b>{name}</b>")) + 8 <= Table::DATE, "{name}");
     }
-    assert!(Table::COLUMNS.iter().sum::<i32>() + Table::DATE <= 720 - 212 - 6);
+    assert!(Table::COLUMNS.iter().sum::<i32>() - Table::COLUMNS[Table::YEAR as usize] <= 720 - 255 - 6);
 }

@@ -210,11 +210,22 @@ pub(super) fn tile(svc: usize, side: i32) -> Option<gtk::gdk_pixbuf::Pixbuf> {
     gtk::gdk::pixbuf_get_from_surface(&s, 0, 0, side, side)
 }
 
+impl Settings {
+    fn kept_entry(&self, key: &str, recent: bool) -> Option<&Kept> {
+        // The same playlist can be in both lists. Only Recent records where it was played.
+        let (first, other) = if recent {
+            (&self.kept_recent, &self.kept_favorites)
+        } else {
+            (&self.kept_favorites, &self.kept_recent)
+        };
+        first.iter().chain(other).find(|k| k.key == key)
+    }
+}
+
 impl App {
     fn kept(&self, key: &str) -> Option<Kept> {
-        let c = self.cfg.borrow();
-        let mut all = c.kept_favorites.iter().chain(&c.kept_recent);
-        all.find(|k| k.key == key).cloned()
+        let recent = self.lib.title() == "Recent";
+        self.cfg.borrow().kept_entry(key, recent).cloned()
     }
     /// What a card of Favorites or Recent stands for; any other row as it is.
     pub(super) fn real_row(&self, t: Track) -> Track {
@@ -541,6 +552,21 @@ mod tests {
         let mut again = vec![];
         add_from_file(&mut again, &text);
         assert_eq!(again, list);
+    }
+    #[test]
+    fn recent_uses_the_saved_position_even_for_a_favorite() {
+        let favorite = Kept::of(&row(SP, "playlist", "7")).unwrap();
+        let mut played = favorite.clone();
+        played.index = Some(3);
+        let key = favorite.key.clone();
+        let cfg = Settings {
+            kept_favorites: vec![favorite],
+            kept_recent: vec![played],
+            ..Settings::default()
+        };
+        assert_eq!(cfg.kept_entry(&key, true).unwrap().index, Some(3));
+        assert_eq!(cfg.kept_entry(&key, false).unwrap().index, None);
+        assert!(cfg.kept_entry("missing", true).is_none());
     }
     #[test]
     fn recent_has_each_list_once() {

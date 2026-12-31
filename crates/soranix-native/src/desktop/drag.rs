@@ -21,6 +21,32 @@ impl Drag {
     }
 }
 
+fn cancel_drag(drag: &mut Option<Drag>, held: bool, version: u64) -> Option<Drag> {
+    drag.take_if(|d| !held || d.row(version).is_none())
+}
+
+fn release_drag(drag: &mut Option<Drag>, button: u32) -> Option<Drag> {
+    drag.take_if(|_| button == 1)
+}
+
+#[test]
+fn releasing_another_button_keeps_the_primary_drag() {
+    let mut drag = Some(Drag { start: (0., 0.), row: 1, version: 3, on: true, several: true });
+    assert!(release_drag(&mut drag, 2).is_none());
+    assert_eq!(release_drag(&mut drag, 1).map(|d| d.row), Some(1));
+    assert!(drag.is_none());
+}
+
+#[test]
+fn moving_without_the_primary_button_cancels_a_lost_drag() {
+    for on in [false, true] {
+        let mut drag = Some(Drag { start: (0., 0.), row: 1, version: 3, on, several: true });
+        assert!(cancel_drag(&mut drag, true, 3).is_none());
+        assert_eq!(cancel_drag(&mut drag, false, 3).map(|d| d.on), Some(on));
+        assert!(drag.is_none());
+    }
+}
+
 #[test]
 fn a_drag_cannot_move_a_different_row_after_the_playlist_changes() {
     let song = |title: &str| Track { title: title.into(), ..Track::empty() };
@@ -122,7 +148,7 @@ fn inside(r: &gdk::Rectangle, (x, y): (f64, f64)) -> bool {
 /// The row of a list that songs let go at this place of the screen would go in front of.
 fn row_at(list: &Table, at: (f64, f64), rows: usize) -> Option<usize> {
     use gtk::TreeViewDropPosition::{Before, IntoOrBefore};
-    let r = area(&list.scroll).filter(|r| inside(r, at))?;
+    let r = area(&list.tree).filter(|r| inside(r, at))?;
     let (x, y) = (at.0 as i32 - r.x(), at.1 as i32 - r.y());
     Some(match list.tree.dest_row_at_pos(x, y) {
         Some((Some(path), side)) => {
@@ -139,6 +165,30 @@ fn row_at(list: &Table, at: (f64, f64), rows: usize) -> Option<usize> {
         }
         _ => rows,
     })
+}
+#[test]
+#[ignore = "uses GTK's display backend to render offscreen"]
+fn dropping_into_an_inset_list_uses_the_row_under_the_pointer() {
+    gtk::init().unwrap();
+    let list = Table::new(true);
+    list.tree.set_margin_top(32);
+    let songs = (1..=4).map(|n| Track { title: format!("Song {n}"), ..Track::empty() });
+    list.fill(&songs.collect::<Vec<_>>());
+    let window = gtk::OffscreenWindow::new();
+    window.set_default_size(480, 240);
+    window.add(&list.scroll);
+    window.show_all();
+    window.check_resize();
+    while gtk::events_pending() {
+        gtk::main_iteration_do(false);
+    }
+    let path = gtk::TreePath::from_indicesv(&[1]);
+    let row = list.tree.background_area(Some(&path), gtk::TreeViewColumn::NONE);
+    assert!(row.height() > 0);
+    let before = on_screen(&list.tree, (40., f64::from(row.y() + 1)));
+    let after = on_screen(&list.tree, (40., f64::from(row.y() + row.height() - 2)));
+    assert_eq!(row_at(&list, before, 4), Some(1));
+    assert_eq!(row_at(&list, after, 4), Some(2));
 }
 /// A line before this row of a list, or none.
 fn line_at(tree: &gtk::TreeView, row: Option<usize>, rows: usize) {
@@ -177,12 +227,8 @@ impl App {
             let here = tree.bin_window() == e.window();
             let row = tree.path_at_pos(x as i32, y as i32).and_then(|p| p.0);
             if let Some(path) = row.filter(|_| here && plain && e.button() == 1) {
-                if let Some(row) = path
-                    .indices()
-                    .first()
-                    .copied()
-                    .and_then(|i| usize::try_from(i).ok())
-                {
+                let table = if library { &a.lib.table } else { &a.playlist };
+                if let Some(row) = table.row_index(&path) {
                     let picks = tree.selection();
                     let single = e.event_type() == gdk::EventType::ButtonPress;
                     let several =
@@ -208,29 +254,24 @@ impl App {
             let mut begins = None;
             {
                 let mut drag = a.pulled.borrow_mut();
-                let Some(d) = drag.as_mut() else {
-                    return glib::Propagation::Proceed;
-                };
-                // A move without the button is no part of it.
-                if !e.state().contains(gdk::ModifierType::BUTTON1_MASK) {
-                    return glib::Propagation::Proceed;
-                }
-                let Some(row) = d.row(a.drag_version(library)) else {
-                    let was_dragging = d.on;
-                    drag.take();
+                let held = e.state().contains(gdk::ModifierType::BUTTON1_MASK);
+                if let Some(old) = cancel_drag(&mut drag, held, a.drag_version(library)) {
                     drop(drag);
                     free.set(true);
-                    if was_dragging {
+                    if old.on {
                         a.drag_over(tree);
                     }
-                    return glib::Propagation::Stop;
+                    return if held { glib::Propagation::Stop } else { glib::Propagation::Proceed };
+                }
+                let Some(d) = drag.as_mut() else {
+                    return glib::Propagation::Proceed;
                 };
                 if !d.on && (at.0 - d.start.0).abs().max((at.1 - d.start.1).abs()) < 5. {
                     return glib::Propagation::Stop;
                 }
                 if !d.on {
                     d.on = true;
-                    begins = Some(row);
+                    begins = Some(d.row);
                     let hand = gdk::Cursor::from_name(&tree.display(), "grabbing");
                     if let Some(w) = tree.bin_window() {
                         w.set_cursor(hand.as_ref())
@@ -250,8 +291,10 @@ impl App {
             let Some(a) = a.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            picking.set(true);
-            let Some(d) = a.pulled.take().filter(|_| e.button() == 1) else {
+            if e.button() == 1 {
+                picking.set(true);
+            }
+            let Some(d) = release_drag(&mut a.pulled.borrow_mut(), e.button()) else {
                 return glib::Propagation::Proceed;
             };
             if d.on {
@@ -261,9 +304,9 @@ impl App {
                 return glib::Propagation::Stop;
             };
             if !d.on {
-                if d.several {
+                let table = if library { &a.lib.table } else { &a.playlist };
+                if let Some(path) = d.several.then(|| table.row_path(row)).flatten() {
                     // Only a click: now this song is the one picked.
-                    let path = gtk::TreePath::from_indicesv(&[row as i32]);
                     tree.selection().unselect_all();
                     tree.selection().select_path(&path)
                 }
@@ -385,13 +428,7 @@ impl App {
             if !rows.contains(&row) {
                 rows = vec![row]
             }
-            let n = self.p.borrow().queue.tracks.len();
-            let before = before.min(n);
-            rows.retain(|&r| r < n);
-            let first = before.saturating_sub(rows.iter().filter(|r| **r < before).count());
-            self.p.borrow_mut().queue.move_rows(&rows, before);
-            self.refresh_queue();
-            self.pick_rows(first, rows.len());
+            self.move_playlist_rows(&rows, before);
             return;
         }
         if let Drop::List(before) = to {
@@ -443,16 +480,15 @@ impl App {
                     q.move_rows(&(old..old + n).collect::<Vec<_>>(), before);
                 }
                 self.refresh_queue();
-                self.pick_rows(before, n);
+                self.playlist.select_rows(before..before + n);
                 self.flash(&format!("ADDED {n} SONG{s} TO THE PLAYLIST"), 1800)
             }
         }
     }
-    fn pick_rows(&self, first: usize, n: usize) {
-        let picks = self.playlist.tree.selection();
-        picks.unselect_all();
-        for row in first..first + n {
-            picks.select_path(&gtk::TreePath::from_indicesv(&[row as i32]))
-        }
+    pub(super) fn move_playlist_rows(&self, rows: &[usize], before: usize) -> usize {
+        let moved = self.p.borrow_mut().queue.move_rows(rows, before);
+        self.refresh_queue();
+        self.playlist.select_rows(moved.clone());
+        moved.start
     }
 }

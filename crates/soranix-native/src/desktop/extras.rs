@@ -40,6 +40,121 @@ pub(super) fn pick(parent: &gtk::Window, title: &str, save_as: Option<&str>) -> 
     dialog.close();
     result
 }
+
+fn can_export_local_selection(songs: &[Track]) -> bool {
+    songs.len() >= 2 && local::playlist_files(songs).count() == songs.len()
+}
+
+fn local_playlist_text(songs: &[Track]) -> String {
+    let mut lines = String::from("#EXTM3U\n");
+    for t in songs {
+        let secs = if t.dur == 0 { -1 } else { (t.dur / 1000) as i64 };
+        let name = t.label().replace(['\r', '\n'], " ");
+        lines.push_str(&format!("#EXTINF:{secs},{name}\n{}\n", t.uri));
+    }
+    lines
+}
+
+fn local_playlist_rows(path: &Path, text: &str) -> Vec<Track> {
+    text.split(['\r', '\n'])
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .filter_map(|s| {
+            let file_uri = s.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+            let file = if file_uri {
+                url::Url::parse(s).ok()?.to_file_path().ok()?
+            } else {
+                path.parent()?.join(s)
+            };
+            if file.is_file() {
+                Track::file(&file)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn local_playlists_accept_carriage_return_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("songs.m3u");
+    let first = dir.path().join("first song.wav");
+    let second = dir.path().join("second # song.wav");
+    for path in [&first, &second] {
+        std::fs::write(path, []).unwrap();
+    }
+    let uri = url::Url::from_file_path(second).unwrap();
+    for ending in ["\n", "\r\n", "\r"] {
+        let text = ["#EXTM3U", "first song.wav", uri.as_str(), "missing.wav", "first song.wav"]
+            .join(ending);
+        let rows = local_playlist_rows(&playlist, &text);
+        let titles: Vec<_> = rows.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["first song.wav", "second # song.wav", "first song.wav"],
+            "{ending:?}"
+        );
+    }
+}
+
+#[test]
+fn local_playlists_accept_mixed_case_file_schemes() {
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("songs.m3u");
+    let file = dir.path().join("song #1.wav");
+    std::fs::write(&file, []).unwrap();
+    let uri = url::Url::from_file_path(&file).unwrap();
+    let upper = uri.as_str().replacen("file:", "FILE:", 1);
+    let mixed = uri.as_str().replacen("file:", "FiLe:", 1);
+    let rows = local_playlist_rows(&playlist, &format!("{uri}\n{upper}\n{mixed}"));
+    assert_eq!(
+        rows.into_iter().map(|t| t.uri).collect::<Vec<_>>(),
+        [uri.clone(), uri.clone(), uri]
+    );
+}
+
+#[test]
+fn exporting_local_selection_keeps_the_rows_and_file_urls() {
+    let first = Track {
+        title: "Café\nLive".into(),
+        dur: 4200,
+        uri: url::Url::parse("file:///C:/Music/Caf%C3%A9%20%231.wav").unwrap(),
+        ..Track::empty()
+    };
+    let second = Track {
+        title: "Acoustic".into(),
+        uri: url::Url::parse("file:///C:/Music/100%25.wav").unwrap(),
+        ..Track::empty()
+    };
+    let songs = [first.clone(), second, first];
+    assert!(can_export_local_selection(&songs));
+    assert_eq!(
+        local_playlist_text(&songs),
+        concat!(
+            "#EXTM3U\n",
+            "#EXTINF:4,Café Live\nfile:///C:/Music/Caf%C3%A9%20%231.wav\n",
+            "#EXTINF:-1,Acoustic\nfile:///C:/Music/100%25.wav\n",
+            "#EXTINF:4,Café Live\nfile:///C:/Music/Caf%C3%A9%20%231.wav\n",
+        ),
+    );
+}
+
+#[test]
+fn exporting_local_selection_requires_only_local_songs() {
+    let file = Track {
+        uri: url::Url::parse("file:///C:/Music/song.wav").unwrap(),
+        ..Track::empty()
+    };
+    assert!(!can_export_local_selection(&[]));
+    assert!(!can_export_local_selection(std::slice::from_ref(&file)));
+    let stream = Track::stream("https://example.invalid/radio").unwrap();
+    assert!(!can_export_local_selection(&[file.clone(), stream]));
+    let non_song = Track { kind: "album".into(), ..file.clone() };
+    assert!(!can_export_local_selection(&[file.clone(), non_song]));
+    let served = Track { service: SP, ..file.clone() };
+    assert!(!can_export_local_selection(&[file, served]));
+}
+
 /// The player's look for choosing a file.
 pub(super) fn dress_files(d: &gtk::FileChooserDialog) {
     bars::wear(d);
@@ -386,28 +501,33 @@ impl App {
             }
             return;
         }
-        let Some(path) = pick(
-            &self.windows[2],
-            "Save local playlist (.m3u8)",
-            Some("playlist.m3u8"),
-        ) else {
+        self.save_local_playlist(&self.windows[2], &tracks);
+    }
+    pub(super) fn export_local_selection_item(
+        self: &Rc<Self>,
+        menu: &gtk::Menu,
+        parent: &gtk::Window,
+        songs: &[Track],
+    ) {
+        if can_export_local_selection(songs) {
+            let parent = parent.clone();
+            let songs = songs.to_vec();
+            let label = popup::tr(self.language(), "Save selection as M3U8…");
+            self.item(menu, &label, move |a| a.save_local_playlist(&parent, &songs));
+        }
+    }
+    fn save_local_playlist(&self, parent: &gtk::Window, songs: &[Track]) {
+        let language = self.language();
+        let title = popup::tr(language, "Save local playlist (.m3u8)");
+        let Some(path) = pick(parent, &title, Some("playlist.m3u8")) else {
             return;
         };
-        let mut lines = String::from("#EXTM3U\n");
-        for t in &tracks {
-            let secs = if t.dur == 0 {
-                -1
-            } else {
-                (t.dur / 1000) as i64
-            };
-            let name = t.label().replace(['\r', '\n'], " ");
-            lines.push_str(&format!("#EXTINF:{secs},{name}\n{}\n", t.uri));
-        }
-        if std::fs::write(path, lines).is_err() {
-            self.status("Could not save playlist")
+        let message = if std::fs::write(path, local_playlist_text(songs)).is_err() {
+            "Could not save playlist"
         } else {
-            self.status("Playlist saved")
-        }
+            "Playlist saved"
+        };
+        self.status(&popup::tr(language, message));
     }
     pub fn open_list(self: &Rc<Self>) {
         let Some(path) = pick(&self.windows[2], "Open local playlist", None) else {
@@ -417,23 +537,7 @@ impl App {
             self.status("Cannot read playlist");
             return;
         };
-        let lines = local::text_of(&bytes);
-        let rows = lines
-            .lines()
-            .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            .filter_map(|s| {
-                let f = if s.starts_with("file:") {
-                    url::Url::parse(s).ok()?.to_file_path().ok()?
-                } else {
-                    path.parent()?.join(s)
-                };
-                if f.is_file() {
-                    Track::file(&f)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let rows = local_playlist_rows(&path, &local::text_of(&bytes));
         if rows.is_empty() {
             self.status("No local tracks found");
             return;

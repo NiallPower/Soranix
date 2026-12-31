@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "soranix-core"
-version = "1.0.352"
+version = "1.0.353"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "soranix-native"
-version = "1.0.352"
+version = "1.0.353"
 dependencies = [
  "aes",
  "base64 0.22.1",

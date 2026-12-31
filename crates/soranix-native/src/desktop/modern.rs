@@ -363,19 +363,24 @@ impl App {
         let more = cfg.modern_kept.len().saturating_sub(SKINS);
         cfg.modern_kept.drain(..more);
     }
+    /// The size of the player (0) or the equalizer (4) in this skin.
+    pub(super) fn fit_size(&self, i: usize) -> (i32, i32) {
+        let base = self.modern.base.get();
+        let place = if i == 0 { Place::Main } else { Place::Eq };
+        let rolled = self.rolls.borrow().contains_key(&i);
+        match self.modern_place(i).and_then(|_| self.modern_size(place)) {
+            Some(size) => size,
+            None if i == 0 && rolled => (base, self.strip_height(base)),
+            None if i == 0 => (base, base * 116 / 275),
+            None if rolled => (self.eq_size().0, self.bar_height(4)),
+            None => self.eq_size(),
+        }
+    }
     /// The windows get the skin's sizes, or their own again.
     pub(super) fn fit_modern(&self) {
         let base = self.modern.base.get();
-        for (i, place) in [(0, Place::Main), (4, Place::Eq)] {
-            let size = self.modern_place(i).and_then(|_| self.modern_size(place));
-            let rolled = self.rolls.borrow().contains_key(&i);
-            let (w, h) = match size {
-                Some(size) => size,
-                None if i == 0 && rolled => (base, self.strip_height(base)),
-                None if i == 0 => (base, base * 116 / 275),
-                None if rolled => (550, self.views[4].height_request()),
-                None => (550, 232),
-            };
+        for i in [0, 4] {
+            let (w, h) = self.fit_size(i);
             let (view, win) = (&self.views[i], &self.windows[i]);
             let was = (view.width_request(), view.height_request());
             if was != (w, h) {
@@ -896,7 +901,7 @@ impl App {
             Act::SongMenu => {
                 let row = self.p.borrow().queue.index();
                 match row {
-                    Some(row) => self.song_menu(vec![row], true),
+                    Some(row) => self.song_menu(vec![row], controls::SongMenuSource::PlayingOrder),
                     None => self.menu(),
                 }
             }
@@ -953,7 +958,7 @@ impl App {
             Act::LookMenu => self.visual_menu(),
             Act::Pick(row) => self.playlist.select(row),
             Act::Play(row) => self.play_row(row, false),
-            Act::RowMenu => self.song_menu(self.playlist.selected(), false),
+            Act::RowMenu => self.song_menu(self.playlist.selected(), controls::SongMenuSource::Playlist),
             Act::Leave => {
                 self.close_player();
                 let (a, turn) = (Rc::downgrade(self), self.modern.turn.get());

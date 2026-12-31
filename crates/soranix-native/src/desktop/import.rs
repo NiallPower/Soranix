@@ -365,10 +365,14 @@ impl Kept {
     fn tidy(&mut self, now: u64) {
         self.0.retain(|_, (at, _)| now.saturating_sub(*at) < KEEP);
         if self.0.len() > KEPT_SONGS {
-            let mut ages: Vec<u64> = self.0.values().map(|(at, _)| *at).collect();
-            ages.sort_unstable_by(|a, b| b.cmp(a));
-            let oldest = ages[KEPT_SONGS - 1];
-            self.0.retain(|_, (at, _)| *at >= oldest)
+            let excess = self.0.len() - KEPT_SONGS;
+            let mut by_age: Vec<_> = self.0.iter().map(|(key, (at, _))| (*at, key)).collect();
+            // Use the keys to break ties so a batch saved in one second still has a limit.
+            let (oldest, _, _) = by_age.select_nth_unstable(excess);
+            let remove: Vec<_> = oldest.iter().map(|&(_, key)| key.clone()).collect();
+            for key in remove {
+                self.0.remove(&key);
+            }
         }
     }
 }
@@ -988,6 +992,21 @@ mod tests {
         assert!(k.get(&song(1), 3000).is_none(), "the oldest goes first");
         k.tidy(2000 + KEEP * 2);
         assert!(k.0.is_empty());
+    }
+    #[test]
+    fn the_import_cache_stays_bounded_when_lookup_times_tie() {
+        let mut kept = Kept::default();
+        for n in 0..KEPT_SONGS + 5 {
+            kept.0.insert(format!("Song {n}"), (1000, vec![]));
+        }
+        kept.0.insert("Newest".into(), (1001, vec![]));
+        kept.0.insert("Expired".into(), (0, vec![]));
+
+        kept.tidy(KEEP);
+
+        assert!(kept.0.contains_key("Newest"));
+        assert!(!kept.0.contains_key("Expired"));
+        assert_eq!(kept.0.len(), KEPT_SONGS);
     }
     #[test]
     fn titles_and_artists() {

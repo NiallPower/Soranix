@@ -6,7 +6,7 @@
 
 Eleven music services, one skinned player. Real Winamp and Windows Media Player skins, synced lyrics, 42 visualizers, MilkDrop,<br>and playlists that mix songs from everywhere.
 
-[![Rust beta](https://img.shields.io/badge/Rust_beta-1.0.352-1DB954?style=for-the-badge&labelColor=12131f)](https://github.com/mixooo/Soranix/releases/tag/rust-v1.0.352)
+[![Rust beta](https://img.shields.io/badge/Rust_beta-1.0.353-1DB954?style=for-the-badge&labelColor=12131f)](https://github.com/mixooo/Soranix/releases/tag/rust-v1.0.353)
 [![Stars](https://img.shields.io/github/stars/mixooo/Soranix?style=for-the-badge&color=FFCC00&labelColor=12131f)](../../stargazers)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=12131f)](https://discord.gg/NGJ5wzVEd5)
 [![MIT license](https://img.shields.io/badge/license-MIT-B07CFF?style=for-the-badge&labelColor=12131f)](LICENSE)
@@ -26,7 +26,7 @@ Eleven music services, one skinned player. Real Winamp and Windows Media Player 
 | | **Soranix (Rust)** | **Soranix (Electron)** |
 |---|---|---|
 | State | **BETA.** Gets the new features | **Stable.** For everyone who doesn't want a beta, and for Mac |
-| Download | [Rust beta 1.0.352](https://github.com/mixooo/Soranix/releases/tag/rust-v1.0.352), marked *Pre-release* | [Latest release](../../releases/latest) |
+| Download | [Rust beta 1.0.353](https://github.com/mixooo/Soranix/releases/tag/rust-v1.0.353), marked *Pre-release* | [Latest release](../../releases/latest) |
 | Files are called | `Soranix-Rust-<version>...` | `Soranix-<version>...` |
 | Systems | Windows, Linux | Windows, Mac, Linux |
 | Windows installer | about 49 MB | about 125 MB |
@@ -38,7 +38,7 @@ They are two separate apps. You can install both next to each other: each has it
 
 ## Download
 
-| System | File on the [release page](https://github.com/mixooo/Soranix/releases/tag/rust-v1.0.352) |
+| System | File on the [release page](https://github.com/mixooo/Soranix/releases/tag/rust-v1.0.353) |
 |---|---|
 | **Windows** 10 or 11 (x64) | `Soranix-Rust-<version>-windows-x64.msi` |
 | **Linux** (x64), as new as Ubuntu 24.04 | `Soranix-Rust-<version>-linux-x86_64.AppImage` |

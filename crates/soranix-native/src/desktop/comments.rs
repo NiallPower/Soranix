@@ -51,10 +51,68 @@ pub(super) struct Chat {
     /// SoundCloud's, in the order they are said, and how many of them were.
     lines: RefCell<Vec<rules::Line>>,
     said: Cell<usize>,
+    feed: RefCell<Vec<String>>,
     /// Where the song was then, in milliseconds.
     at: Cell<i64>,
     second: Cell<i64>,
 }
+impl Chat {
+    pub(super) fn clear_feed(&self) {
+        self.feed.borrow_mut().clear();
+    }
+
+    fn reset_lines(&self) {
+        self.lines.borrow_mut().clear();
+        self.said.set(0);
+        self.clear_feed();
+    }
+
+    fn comment_at(&self, time: u64) -> Option<String> {
+        const EACH: u64 = 8_000_000_000;
+        let feed = self.feed.borrow();
+        let i = (time / EACH).checked_rem(feed.len() as u64)?;
+        feed.get(i as usize).cloned()
+    }
+
+    fn needs_rebuild(&self, now: i64) -> bool {
+        let before = self.at.get();
+        if now >= before {
+            return now > before + 15_000;
+        }
+        // Even a small rewind can leave a comment visible before its timestamp.
+        now < before - 1500
+            || self.said.get().checked_sub(1).is_some_and(|i| self.lines.borrow()[i].at > now)
+    }
+}
+
+#[test]
+fn resetting_timed_comments_clears_the_overlay_before_the_first_comment() {
+    let chat = Chat::default();
+    chat.feed.replace(vec!["A comment from later in the song".into()]);
+    chat.said.set(1);
+    assert!(chat.comment_at(20_000_000_000).is_some());
+    chat.reset_lines();
+    assert_eq!(chat.said.get(), 0);
+    assert_eq!(chat.comment_at(0), None);
+}
+
+#[test]
+fn a_short_rewind_across_a_timed_comment_rebuilds_the_display() {
+    let chat = Chat::default();
+    chat.lines.replace(vec![rules::Line {
+        at: 20_000,
+        user: "listener".into(),
+        text: "A timed comment".into(),
+        mine: false,
+    }]);
+    chat.at.set(20_200);
+    chat.said.set(1);
+    assert!(!chat.needs_rebuild(20_000));
+    assert!(chat.needs_rebuild(19_900));
+    chat.said.set(0);
+    assert!(!chat.needs_rebuild(19_900));
+}
+
 struct Parts {
     outer: gtk::Box,
     topic: gtk::Label,
@@ -310,10 +368,7 @@ impl App {
     }
     /// The comment to show over a picture, so far into the song.
     pub(super) fn comment_at(&self, time: u64) -> Option<String> {
-        const EACH: u64 = 8_000_000_000;
-        let feed = self.comments_feed.borrow();
-        let i = (time / EACH).checked_rem(feed.len() as u64)?;
-        feed.get(i as usize).cloned()
+        self.now.chat.comment_at(time)
     }
     fn comments_seen(&self) -> bool {
         self.now.comments.get().is_some_and(|w| w.is_visible())
@@ -359,9 +414,7 @@ impl App {
         chat.asked.set(chat.asked.get() + 1);
         chat.song.replace(song.clone());
         chat.data.take();
-        chat.lines.borrow_mut().clear();
-        chat.said.set(0);
-        self.comments_feed.borrow_mut().clear();
+        chat.reset_lines();
         chat.stage.set(Stage::None);
         self.apply_comments_theme();
         let Some(t) = song.filter(|t| matches!(t.service, 5 | YT)) else {
@@ -534,8 +587,7 @@ impl App {
             }
         }
         chat.second.set(-1);
-        chat.lines.borrow_mut().clear();
-        chat.said.set(0);
+        chat.reset_lines();
         let Some(data) = data else { return };
         if tube {
             if self.comments_on_top() {
@@ -543,7 +595,7 @@ impl App {
                 let items = data["items"].as_array().into_iter().flatten();
                 let texts = items.filter_map(|r| r["text"].as_str()).take(50);
                 let texts = texts.map(|s| s.chars().take(100).collect());
-                self.comments_feed.replace(texts.collect());
+                chat.feed.replace(texts.collect());
             }
             return self.show_tube();
         }
@@ -579,8 +631,7 @@ impl App {
         if self.comments_on_top() {
             let last = &lines[upto - 1];
             let text = format!("<{}> {}", last.user, last.text);
-            self.comments_feed
-                .replace(vec![text.chars().take(100).collect()]);
+            chat.feed.replace(vec![text.chars().take(100).collect()]);
         }
     }
     /// A few times a second while a song plays.
@@ -602,7 +653,7 @@ impl App {
         if chat.song.borrow().as_ref().is_none_or(|t| t.service != 5) {
             return;
         }
-        let (now, before) = (self.chat_time(), chat.at.get());
+        let now = self.chat_time();
         if let Some(parts) = chat.parts.get().filter(|_| seen) {
             if chat.second.replace(now / 1000) != now / 1000 {
                 parts.stamp.set_text(&format!("[{}]", rules::stamp(now)))
@@ -611,7 +662,7 @@ impl App {
         if chat.stage.get() != Stage::Here {
             return;
         }
-        if now < before - 1500 || now > before + 15_000 {
+        if chat.needs_rebuild(now) {
             return self.show_song_comments();
         }
         chat.at.set(now);

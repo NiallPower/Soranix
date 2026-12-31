@@ -345,6 +345,26 @@ fn a_damaged_script_is_refused_never_half_read() {
     }
 }
 #[test]
+fn its_minimize_button_minimizes() {
+    use super::live::Place;
+    let xml = br#"<container id="main"><layout id="normal" w="100" h="50">
+        <button id="down" action="MINIMIZE" x="0" y="0" w="10" h="10" rectrgn="1"/>
+        <button id="shut" action="CLOSE" x="20" y="0" w="10" h="10" rectrgn="1"/>
+        </layout></container>"#;
+    let mut skin = Wal::parse(files(&[("skin.xml", xml)]));
+    skin.wear(Now::default(), HashMap::new(), (100., 50.));
+    skin.live.acts.clear();
+    for x in [5., 25.] {
+        skin.mouse_move(Place::Main, x, 5.);
+        if x == 5. {
+            assert_eq!(skin.tip(Place::Main), (true, "Minimize".into()));
+        }
+        skin.mouse_down(Place::Main, x, 5.);
+        skin.mouse_up(Place::Main, x, 5.);
+    }
+    assert_eq!(skin.live.acts, [Act::Minimize, Act::Close(Place::Main)]);
+}
+#[test]
 fn its_small_window_opens_real_windows() {
     let names: std::collections::HashSet<_> = WINDOWS.iter().map(|w| w.1).collect();
     assert_eq!(names.len(), WINDOWS.len());

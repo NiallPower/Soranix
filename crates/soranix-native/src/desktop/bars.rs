@@ -107,9 +107,13 @@ fn framed(d: &gtk::Window, own: Option<Frame>) {
         let (w, h) = (d.allocated_width(), d.allocated_height());
         gtk::render_background(&d.style_context(), c, 0., 0., w as f64, h as f64);
         if let Some(app) = APP.with(|a| a.borrow().upgrade()) {
-            let title = d.title().unwrap_or_default().to_uppercase();
-            let title = short(c, &title, w as f64 - 80.);
             if let Ok(p) = app.p.try_borrow() {
+                let title = d.title().unwrap_or_default().to_uppercase();
+                let title = if !p.classic && p.art.look.grounds.is_some() {
+                    title
+                } else {
+                    short(c, &title, w as f64 - 80.)
+                };
                 let _ = c.save();
                 let state = [d.is_active(), CLOSING.with(Cell::get)];
                 match own.filter(|_| p.classic) {

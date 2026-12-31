@@ -206,11 +206,16 @@ impl App {
     /// How much more than the library's 6 pixels the frame of this skin takes, left and right.
     pub(super) fn frame_sides(&self) -> (i32, i32) {
         let p = self.p.borrow();
-        let more = |key: &str| match p.classic {
-            true => 0,
-            false => p.art.get(key).map_or(0, |s| (s.w + 2 - 6).max(0)),
+        if p.classic {
+            return (0, 0);
+        }
+        let sides = if p.art.look.bottom.is_none() {
+            ui::FALLBACK_FRAME_SIDES
+        } else {
+            let width = |key| p.art.get(key).map_or(0, |s| s.w);
+            (width("gL"), width("gR"))
         };
-        (more("gL"), more("gR"))
+        ((sides.0 + 2 - 6).max(0), (sides.1 + 2 - 6).max(0))
     }
     pub fn resize_panel(&self, i: usize, width: i32, height: i32) {
         self.resize_panel_on(i, width, height, self.area_of(i));
@@ -223,19 +228,10 @@ impl App {
         let panels = self.panels.borrow();
         let Some(panel) = panels.get(&i) else { return };
         let (bw, bh) = panel.initial;
-        let (mw, mh) = match i {
-            0 => (275, 116),
-            2 => (550, 222),
-            3 => (720, 320),
-            5 => (320, 240),
-            _ => (300, 420),
-        };
-        let mut w = width.clamp(mw, screen.width().max(mw));
-        let mut h = height.clamp(mh, screen.height().max(mh));
-        if i == 0 {
-            w = w.min(1375).min((screen.height() * 275 / 116).max(mw));
-            h = (w * 116 + 137) / 275;
-        }
+        let (mut w, mut h) = self.panel_size(i, (width, height), screen);
+        // What lies on a scaled window has its place as if the window was Medium.
+        let (real, z) = ((w, h), self.zoom_of(i));
+        (w, h) = (size::by(w, 1. / z), size::by(h, 1. / z));
         let (classic, footer) = {
             let p = self.p.borrow();
             (p.classic, (!p.classic).then(|| p.art.look.bottom.unwrap_or(14)))
@@ -413,10 +409,20 @@ impl App {
                 }
                 _ => {}
             }
+            if z != 1. {
+                let (right, below) = (size::by(x + cw, z), size::by(y + ch, z));
+                (x, y) = (size::by(x, z), size::by(y, z));
+                (cw, ch) = (right - x, below - y)
+            }
             child.set_size_request(cw.max(1), ch.max(1));
             panel.fixed.move_(child, x, y);
         }
-        panel.fixed.move_(&panel.grip, w - 18, h - 18);
+        if z != 1. {
+            (w, h) = real
+        }
+        let side = self.grip_side(i);
+        panel.grip.set_size_request(side, side);
+        panel.fixed.move_(&panel.grip, w - side, h - side);
         self.views[i].set_size_request(w, h);
         if i == 3 {
             self.fit_tabs(w);

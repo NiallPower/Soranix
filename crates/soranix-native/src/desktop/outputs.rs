@@ -116,6 +116,9 @@ impl App {
     /// The song goes on from the same second on the new output.
     fn use_output(self: &Rc<Self>, device: Option<&gst::Device>) {
         let element = device.and_then(|d| d.create_element(None).ok());
+        // (a next song that was got ready has the old output)
+        self.blend.forget();
+        self.end_blend();
         let mut p = self.p.borrow_mut();
         if let Some(mut r) = self.yt_recovery.get() {
             // The replacement is either stopped or waiting at preroll. Keep it silent.
@@ -123,7 +126,7 @@ impl App {
                 p.a.choose_sink(element);
                 return;
             }
-            let uri = p.a.player.property::<Option<String>>("uri");
+            let uri = Some(p.a.uri().to_owned()).filter(|uri| !uri.is_empty());
             p.a.wait_for_stream(r.to, r.len);
             p.a.choose_sink(element);
             r.phase = RecoveryPhase::Preroll;

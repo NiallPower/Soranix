@@ -1252,7 +1252,7 @@ impl App {
     /// The songs of the opened list that were not loaded yet follow in the playlist.
     pub(super) fn play_rest(self: &Rc<Self>) {
         let from = self.lib.opened();
-        let next = self.lib.next.borrow().clone();
+        let next = self.lib.next_playback_page();
         let stamp = self.p.borrow().queue.stamp();
         match (from, next) {
             (Some(item), Some(next)) => {

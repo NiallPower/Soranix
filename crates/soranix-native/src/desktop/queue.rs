@@ -344,6 +344,9 @@ impl Queue {
         let from = self.cursor + usize::from(self.detached.is_none());
         self.order.get(from..).unwrap_or_default()
     }
+    pub fn upcoming_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.upcoming().iter().map(|&i| &self.tracks[i])
+    }
     /// The song `advance(false, true)` goes to.
     pub fn follows(&self) -> Option<&Track> {
         if self.one && self.current().is_some() {
@@ -475,8 +478,8 @@ impl Queue {
         let keep: Vec<_> = (0..n).filter(|&i| !gone[i]).collect();
         self.arrange(&keep)
     }
-    /// Drag songs in the list: `rows` go in front of `before` (the end when it is the length).
-    pub fn move_rows(&mut self, rows: &[usize], before: usize) {
+    /// Put `rows` before the given position (or at the end) and return their new range.
+    pub fn move_rows(&mut self, rows: &[usize], before: usize) -> std::ops::Range<usize> {
         let n = self.tracks.len();
         let before = before.min(n);
         let mut take = vec![false; n];
@@ -487,23 +490,29 @@ impl Queue {
         }
         let mut list = Vec::with_capacity(n);
         list.extend((0..before).filter(|&i| !take[i]));
+        let start = list.len();
         list.extend((0..n).filter(|&i| take[i]));
+        let end = list.len();
         list.extend((before..n).filter(|&i| !take[i]));
-        self.arrange(&list)
+        self.arrange(&list);
+        start..end
+    }
+    /// Later copies in playlist order, even when playback is shuffled.
+    pub fn duplicate_rows(&self) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        self.tracks.iter().enumerate()
+            .filter_map(|(i, t)| {
+                let repeated = t.key().is_some_and(|k| !seen.insert((k, t.service == super::YT && t.exact_video)));
+                repeated.then_some(i)
+            })
+            .collect()
     }
     pub fn dedupe(&mut self) -> usize {
-        let mut seen = std::collections::HashSet::new();
-        let keep: Vec<_> = (0..self.tracks.len())
-            .filter(|&i| {
-                let t = &self.tracks[i];
-                t.key().is_none_or(|k| seen.insert((k, t.service == super::YT && t.exact_video)))
-            })
-            .collect();
-        let gone = self.tracks.len() - keep.len();
-        if gone > 0 {
-            self.arrange(&keep)
+        let rows = self.duplicate_rows();
+        if !rows.is_empty() {
+            self.remove(&rows)
         }
-        gone
+        rows.len()
     }
     pub fn sort_by<K: Ord>(&mut self, key: impl Fn(&Track) -> K) {
         let mut rows: Vec<_> = (0..self.tracks.len()).collect();
@@ -927,13 +936,43 @@ mod tests {
         assert_eq!(playing(&q), "2");
     }
     #[test]
-    fn duplicate_removal_keeps_exact_video_and_catalog_playback() {
+    fn moving_a_group_to_either_end_keeps_its_order_and_playing_occurrence() {
+        let mut songs = tracks();
+        songs.push(songs[0].clone());
+        let mut q = Queue::default();
+        q.replace(songs);
+        q.select(4);
+        q.toggle_shuffle();
+        let upcoming = rest(&q);
+
+        assert_eq!(q.move_rows(&[1, 4], 0), 0..2);
+        assert_eq!(names(&q), "10023");
+        assert_eq!(q.index(), Some(1));
+        assert_eq!(rest(&q), upcoming);
+
+        assert_eq!(q.move_rows(&[0, 1], q.tracks.len()), 3..5);
+        assert_eq!(names(&q), "02310");
+        assert_eq!(q.index(), Some(4));
+        assert_eq!(rest(&q), upcoming);
+    }
+    #[test]
+    fn duplicate_preview_matches_removal_and_keeps_exact_video_and_catalog_playback() {
         let catalog = Track { service: super::super::YT, id: "video".into(), ..Track::empty() };
         let exact = Track { exact_video: true, ..catalog.clone() };
+        let radio = Track::stream("https://example.invalid/radio").unwrap();
         let mut q = Queue::default();
-        q.replace(vec![catalog.clone(), exact.clone(), catalog, exact]);
+        q.replace(vec![catalog.clone(), exact.clone(), radio.clone(), catalog, radio, exact]);
+        q.select(1);
+        q.toggle_shuffle();
+        let version = q.version;
+        let upcoming = q.upcoming().to_vec();
+        assert_eq!(q.duplicate_rows(), [3, 5]);
+        assert_eq!(q.version, version);
+        assert_eq!(q.upcoming(), upcoming);
+        assert_eq!(q.index(), Some(1));
         assert_eq!(q.dedupe(), 2);
-        assert_eq!(q.tracks.iter().map(|t| t.exact_video).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(q.tracks.iter().map(|t| t.exact_video).collect::<Vec<_>>(), [false, true, false, false]);
+        assert!(q.duplicate_rows().is_empty());
     }
     #[test]
     fn repeat_one_stays_until_the_user_skips() {

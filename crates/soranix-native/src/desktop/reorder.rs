@@ -203,7 +203,7 @@ fn plan(old: &[Track], new: &[usize], picked: &[usize], before: usize, more: boo
 impl App {
     /// The open playlist whose songs can be moved: a list of the user's, in its real order.
     pub(super) fn open_to_move(&self) -> Option<String> {
-        if self.lib.sorted.get() {
+        if self.lib.sorted.get() || self.lib.filtering_list() {
             return None;
         }
         self.own_open()

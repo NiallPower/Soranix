@@ -407,7 +407,7 @@ impl Wal {
             let mut to = f64::from(u8::from(self.state(o, &now) == 0));
             if cfg.ends_with("crossfading") {
                 to = 0.;
-                self.live.acts.push(Act::Say("CROSSFADE: NOT IN SORANIX"))
+                self.live.acts.push(Act::Say("CROSSFADE: IN SETTINGS > SOUND AND PLAYBACK"))
             }
             self.live.keep(&format!("cfg/{cfg}"), Val::Num(to))
         } else {

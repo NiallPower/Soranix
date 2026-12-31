@@ -411,6 +411,9 @@ async fn picture(s: &Services, w: &Wish) -> Option<Vec<u8>> {
 pub fn name_of(t: &Track) -> String {
     services::file_name(&t.label())
 }
+pub(super) fn extension(mp3: bool) -> &'static str {
+    if mp3 { "mp3" } else { "m4a" }
+}
 /// Saves one song, unless it is there already.
 pub async fn song(s: &Services, plan: &Plan, w: &Wish, say: Say<'_>) -> Result<Saved, String> {
     if on_server(&w.song) {
@@ -418,7 +421,7 @@ pub async fn song(s: &Services, plan: &Plan, w: &Wish, say: Say<'_>) -> Result<S
         let (file, new) = s.download(&w.song, plan.dir.clone(), &load).await?;
         return Ok(Saved { file, new, note: String::new() });
     }
-    let kind = if plan.mp3 { "mp3" } else { "m4a" };
+    let kind = extension(plan.mp3);
     let file = plan.dir.join(format!("{}.{kind}", name_of(&w.song)));
     if file.exists() {
         return Ok(Saved { file, new: false, note: String::new() });

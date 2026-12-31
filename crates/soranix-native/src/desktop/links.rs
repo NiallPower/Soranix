@@ -69,12 +69,13 @@ pub(super) fn pasted(text: &str) -> Option<Link> {
     })
 }
 fn one(word: &str) -> Option<Link> {
-    const STARTS: [&str; 12] = [
+    const STARTS: [&str; 13] = [
         "https://",
         "http://",
         "spotify:",
         "open.spotify.com/",
         "spotify.link/",
+        "spotify.app.link/",
         "music.youtube.com/",
         "youtube.com/",
         "youtu.be/",
@@ -715,6 +716,14 @@ mod tests {
             Some((YM, What::Playlist, "playlist:tester:3".into()))
         );
         assert_eq!(of("no link here: spotify is nice"), None);
+    }
+    #[test]
+    fn a_bare_spotify_app_link_is_recognized_as_a_short_link() {
+        let url = "https://spotify.app.link/AbC";
+        let full = parse(url).unwrap();
+        assert_eq!(full, Link { svc: SP, what: What::Short, id: url.into() });
+        assert_eq!(parse("listen (spotify.app.link/AbC)."), Some(full));
+        assert!(parse("https://spotify.app.link.example.com/AbC").is_none());
     }
     #[test]
     fn short_link_redirects_refuse_foreign_hosts_ports_and_credentials() {

@@ -4,6 +4,13 @@ use super::popup::{popup, sep, show, sub};
 use super::*;
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+pub(super) enum SongMenuSource {
+    Playlist,
+    UpNext,
+    PlayingOrder,
+}
+
 fn song_menu_rows<'a>(q: &Queue, version: u64, rows: &'a [usize]) -> &'a [usize] {
     // The menu can stay open while the playlist is edited or replaced.
     if q.version == version {
@@ -11,6 +18,27 @@ fn song_menu_rows<'a>(q: &Queue, version: u64, rows: &'a [usize]) -> &'a [usize]
     } else {
         &[]
     }
+}
+
+fn playlist_move_destinations(rows: &[usize], len: usize) -> [Option<usize>; 2] {
+    let count = rows.len();
+    if !(1..len).contains(&count) {
+        return [None, None];
+    }
+    [
+        rows.iter().any(|&row| row >= count).then_some(0),
+        rows.iter().any(|&row| row < len - count).then_some(len),
+    ]
+}
+
+#[test]
+fn playlist_moves_are_offered_only_when_the_selection_would_change_places() {
+    assert_eq!(playlist_move_destinations(&[], 4), [None, None]);
+    assert_eq!(playlist_move_destinations(&[0], 1), [None, None]);
+    assert_eq!(playlist_move_destinations(&[0, 1, 2, 3], 4), [None, None]);
+    assert_eq!(playlist_move_destinations(&[0, 1], 4), [None, Some(4)]);
+    assert_eq!(playlist_move_destinations(&[2, 3], 4), [Some(0), None]);
+    assert_eq!(playlist_move_destinations(&[0, 3], 4), [Some(0), Some(4)]);
 }
 
 #[test]
@@ -123,6 +151,73 @@ pub(super) fn mini_button_at(x: i32, y: i32) -> Button {
         (_, ..=13) => button_at(0, true, x, y),
         (147..=211, 17..=29) => Button::Key((x - 147) / 13),
         _ => Button::None,
+    }
+}
+/// What a button at the right of the player's title bar does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum BarAct {
+    /// Into mini mode, or back to the full player.
+    Mini,
+    /// All windows into the taskbar.
+    Minimize,
+    Roll,
+    Close,
+}
+/// `mini`: the player is in mini mode, where unrolling leads back to the full player.
+pub(super) fn bar_act(button: Button, mini: bool) -> Option<BarAct> {
+    Some(match button {
+        Button::Mini => BarAct::Mini,
+        Button::Shade if mini => BarAct::Mini,
+        Button::Shade => BarAct::Roll,
+        Button::Minimize => BarAct::Minimize,
+        Button::Close => BarAct::Close,
+        _ => return None,
+    })
+}
+impl BarAct {
+    /// What its tooltip says.
+    pub(super) fn says(self, mini: bool, rolled: bool) -> &'static str {
+        match self {
+            BarAct::Mini if mini => "Full player (Ctrl+M)",
+            BarAct::Mini => "Mini mode (Ctrl+M)",
+            BarAct::Minimize => "Minimize",
+            BarAct::Roll if rolled => "Roll down",
+            BarAct::Roll => "Roll up",
+            BarAct::Close => "Close",
+        }
+    }
+}
+#[test]
+fn every_title_button_does_what_its_tooltip_says() {
+    let at = |x: i32, classic, mini| {
+        let b = if mini && classic { mini_button_at(x, 7) } else { button_at(0, classic, x, 7) };
+        bar_act(b, mini).map(|act| (act, act.says(mini, false)))
+    };
+    let want = [
+        (BarAct::Mini, "Mini mode (Ctrl+M)"),
+        (BarAct::Minimize, "Minimize"),
+        (BarAct::Roll, "Roll up"),
+        (BarAct::Close, "Close"),
+    ];
+    let full = (BarAct::Mini, "Full player (Ctrl+M)");
+    // Soranix's own look: each where it is drawn, 9 wide.
+    for (n, from) in [228, 239, 250, 261].into_iter().enumerate() {
+        for x in from..from + 9 {
+            assert_eq!(at(x, true, false), Some(want[n]), "{x}");
+            assert_eq!(at(x, true, true), Some([full, want[1], full, want[3]][n]), "mini mode, {x}");
+        }
+    }
+    // Winamp's skins have no button for mini mode, and rolling down leads back from it.
+    for (n, from) in [244, 254, 264].into_iter().enumerate() {
+        for x in from..from + 9 {
+            assert_eq!(at(x, false, false), Some(want[n + 1]), "wsz, {x}");
+            assert_eq!(at(x, false, true), Some([want[1], full, want[3]][n]), "wsz in mini mode, {x}");
+        }
+    }
+    assert_eq!(BarAct::Roll.says(false, true), "Roll down");
+    // Nothing else is taken for one of them.
+    for b in [Button::None, Button::Menu, Button::Logo, Button::Key(1), Button::Shuffle] {
+        assert_eq!(bar_act(b, true), None);
     }
 }
 /// What can be pulled there: the volume, and the line at the bottom.
@@ -297,7 +392,7 @@ impl App {
     }
     /// The button in the bar of a window that isn't the player.
     pub(super) fn bar_at(&self, window: usize, x: i32, y: i32) -> Button {
-        let w = self.windows[window].size().0 / 2;
+        let w = self.skin_x(window, self.windows[window].size().0);
         match window {
             0 => Button::None,
             _ if y < 0 || y >= ui::BARS[window] / 2 => Button::None,
@@ -359,17 +454,22 @@ impl App {
         if !on {
             return;
         }
+        let mini = self.mini.borrow().is_some();
+        if let Some(act) = bar_act(down.button, mini).filter(|_| down.window == 0) {
+            return match act {
+                BarAct::Mini => self.mini_mode(),
+                BarAct::Minimize => self.minimize_group(),
+                BarAct::Roll => self.shade(0),
+                BarAct::Close => self.close_player(),
+            };
+        }
         match down.button {
-            Button::Close if down.window != 0 => self.toggle(down.window),
-            Button::Shade if down.window == 0 && self.mini.borrow().is_some() => self.mini_mode(),
+            Button::Close => self.toggle(down.window),
             Button::Shade => self.shade(down.window),
-            Button::Mini => self.mini_mode(),
             Button::Key(n) if self.p.borrow().mini_bar() => self.transport(n),
-            Button::Minimize => self.minimize_group(),
             Button::Letter(n) => self.player_option(n),
             Button::Menu => self.menu(),
             Button::Logo => self.logo_switch(down.since),
-            Button::Close => self.close_player(),
             _ => self.press(down.window, down.at.0, down.at.1),
         }
     }
@@ -604,6 +704,9 @@ impl App {
     pub(super) fn sleep_now(&self) -> bool {
         self.controls.sleep_end.replace(false)
     }
+    pub(super) fn sleeps_after_this(&self) -> bool {
+        self.controls.sleep_end.get()
+    }
     pub(super) fn sleep_items(self: &Rc<Self>) -> gtk::Menu {
         let m = popup();
         let left = self.controls.sleep_at.get().map(|at| {
@@ -695,6 +798,14 @@ impl App {
         self.item(&m, "Sort by album", |a| {
             a.arrange(|q| q.sort_by(|t| (t.album.is_empty(), natural(&t.album))))
         });
+        if local::playlist_files(&self.p.borrow().queue.tracks).nth(1).is_some() {
+            self.item(&m, "Sort local songs by album", |a| {
+                a.arrange(|q| {
+                    let rows = local::playlist_album_order(&q.tracks);
+                    q.arrange(&rows)
+                })
+            });
+        }
         self.item(&m, "Sort by time", |a| a.arrange(|q| q.sort_by(|t| t.dur)));
         self.item(&m, "Sort by service", |a| {
             a.arrange(|q| q.sort_by(|t| NAMES.get(t.service).copied().unwrap_or("")))
@@ -720,6 +831,9 @@ impl App {
         self.tick(&m, "Show Up Next", up_next, |a| a.set_playlist_view(!a.up_next_on()));
         if self.p.borrow().queue.index().is_some() {
             self.item(&m, "Show current song", App::show_current_song);
+        }
+        if !self.p.borrow().queue.upcoming().is_empty() {
+            self.item(&m, "Save Up Next as a playlist…", App::save_up_next);
         }
         if up_next {
             self.item(&m, "Queue window", |a| a.queue_window());
@@ -777,14 +891,21 @@ impl App {
         self.item(&m, "Clear playlist", |a| a.clear_playlist());
         self.show_menu(m);
     }
-    /// The menu on a song: `rows` are places in the playlist. With `next` (in the queue window and
-    /// on the player's title) the songs that come after it stay in their order.
-    pub(super) fn song_menu(self: &Rc<Self>, rows: Vec<usize>, next: bool) {
-        let (version, playing, has_current, songs) = {
+    /// The menu on a song: `rows` are places in the playlist.
+    pub(super) fn song_menu(self: &Rc<Self>, rows: Vec<usize>, source: SongMenuSource) {
+        // In the play-order views and on the title, keep the order when jumping to a song.
+        let next = !matches!(source, SongMenuSource::Playlist);
+        let (version, len, playing, has_current, songs) = {
             let p = self.p.borrow();
             let playing = next && rows.len() == 1 && p.queue.index() == rows.first().copied();
             let songs = rows.iter().filter_map(|&i| p.queue.tracks.get(i).cloned());
-            (p.queue.version, playing, p.queue.current().is_some(), songs.collect::<Vec<Track>>())
+            (
+                p.queue.version,
+                p.queue.tracks.len(),
+                playing,
+                p.queue.current().is_some(),
+                songs.collect::<Vec<Track>>(),
+            )
         };
         let Some(first) = songs.first().cloned() else {
             return;
@@ -797,6 +918,17 @@ impl App {
                 a.play_row(row, next)
             }
         });
+        if next && songs.len() == 1 {
+            self.item(&m, "Show in Playlist", move |a| {
+                let row = song_menu_rows(&a.p.borrow().queue, version, &[play]).first().copied();
+                if let Some(row) = row {
+                    a.show_playlist_row(row);
+                }
+            });
+        }
+        if matches!(source, SongMenuSource::UpNext) && rows.len() == 1 {
+            self.up_next_move_items(&m, version, play);
+        }
         let list = songs.clone();
         self.item(&m, "Add to queue", move |a| a.queue_tracks(list.clone()));
         if has_current {
@@ -816,6 +948,48 @@ impl App {
             .filter(|_| first.service == 0 && songs.len() == 1)
         {
             self.item(&m, "Show in folder", move |a| a.show_in_folder(&path));
+        }
+        if !next {
+            let album = if rows.len() == 1 {
+                local::playlist_album_rows(&self.p.borrow().queue.tracks, play)
+            } else {
+                None
+            };
+            if let Some(album) = album {
+                let label = popup::tr(self.language(), "Select songs from this album");
+                self.item(&m, &label, move |a| {
+                    if !a.up_next_on() && !song_menu_rows(&a.p.borrow().queue, version, &album).is_empty() {
+                        a.playlist.select_rows(album.iter().copied());
+                    }
+                });
+            }
+            let labels = ["Move to start of playlist", "Move to end of playlist"];
+            for (label, before) in labels.into_iter().zip(playlist_move_destinations(&rows, len)) {
+                let Some(before) = before else { continue };
+                let rows = rows.clone();
+                self.item(&m, label, move |a| {
+                    if a.up_next_on() || song_menu_rows(&a.p.borrow().queue, version, &rows).is_empty() {
+                        return;
+                    }
+                    let first = a.move_playlist_rows(&rows, before);
+                    if let Some(path) = a.playlist.row_path(first) {
+                        a.playlist.tree.scroll_to_cell(Some(&path), gtk::TreeViewColumn::NONE, false, 0., 0.);
+                    }
+                });
+            }
+            let duplicates = self.p.borrow().queue.duplicate_rows();
+            if let Some(&first) = duplicates.first() {
+                let label = popup::tr(self.language(), "Select duplicate songs");
+                self.item(&m, &label, move |a| {
+                    if a.up_next_on() || song_menu_rows(&a.p.borrow().queue, version, &duplicates).is_empty() {
+                        return;
+                    }
+                    a.playlist.select_rows(duplicates.iter().copied());
+                    if let Some(path) = a.playlist.row_path(first) {
+                        a.playlist.tree.scroll_to_cell(Some(&path), gtk::TreeViewColumn::NONE, false, 0., 0.);
+                    }
+                });
+            }
         }
         self.item(&m, "Remove from playlist   (Del)", move |a| {
             let current = {
@@ -846,6 +1020,7 @@ impl App {
         let one = first.clone();
         self.item(&m, "Song info...", move |a| a.song_info(&one));
         self.selection_length_item(&m, &songs, true);
+        self.export_local_selection_item(&m, &self.windows[2], &songs);
         sep(&m);
         sub(&m, "Sleep timer", self.sleep_items());
         self.share_items(&m, &songs, true);
@@ -886,11 +1061,16 @@ impl App {
             copy(&names.join("\n"));
             a.flash("TITLE COPIED", 1500)
         });
-        if let Some(path) = file_path_to_copy(songs, only_songs) {
-            let label = popup::tr(self.language(), "Copy file path");
+        if let Some(paths) = file_paths_to_copy(songs, only_songs) {
+            let (label, done) = if songs.len() == 1 {
+                ("Copy file path", "File path copied")
+            } else {
+                ("Copy file paths", "File paths copied")
+            };
+            let label = popup::tr(self.language(), label);
             self.item(&share, &label, move |a| {
-                copy(&path);
-                a.flash("File path copied", 1500)
+                copy(&paths);
+                a.flash(done, 1500)
             });
         }
         sub(m, "Share", share);
@@ -989,6 +1169,10 @@ impl App {
                 self.focus_search(k == 'f');
                 return Stop;
             }
+        }
+        if i == 3 && code == key::Escape && !ctrl && !alt && !shift && self.lib.filtering_list() {
+            self.lib.clear_list_filter();
+            return Stop;
         }
         let focus = gtk::prelude::GtkWindowExt::focused_widget(&self.windows[i]);
         if i == 3 && self.lib.sp_login.visible.get()
@@ -1194,13 +1378,23 @@ fn selection_length_translates_each_duration_message() {
 thread_local! {
     static COPIED: RefCell<String> = const { RefCell::new(String::new()) };
 }
-fn file_path_to_copy(songs: &[Track], only_songs: bool) -> Option<String> {
-    let [song] = songs else { return None };
-    if !only_songs || song.service != 0 {
+fn file_paths_to_copy(songs: &[Track], only_songs: bool) -> Option<String> {
+    if !only_songs || songs.is_empty() {
         return None;
     }
-    let path = song.uri.to_file_path().ok()?.into_os_string().into_string().ok()?;
-    (!path.contains('\0')).then_some(path)
+    let mut paths = Vec::with_capacity(songs.len());
+    for song in songs {
+        if song.service != 0 {
+            return None;
+        }
+        let path = song.uri.to_file_path().ok()?.into_os_string().into_string().ok()?;
+        // A filename with a line break cannot occupy one line of a path list.
+        if path.contains('\0') || (songs.len() > 1 && path.contains(['\r', '\n'])) {
+            return None;
+        }
+        paths.push(path);
+    }
+    Some(paths.join("\n"))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1267,26 +1461,44 @@ fn songs_have_links_only_where_there_is_a_page() {
     assert!(page_of(&Track::empty()).is_none());
 }
 #[test]
-fn only_a_single_local_song_offers_its_file_path() {
+fn a_local_song_offers_its_file_path() {
     let path = if cfg!(windows) {
         r"C:\Music\Café #1 50%.wav"
     } else {
         "/music/Café #1 50%.wav"
     };
     let mut song = Track { uri: url::Url::from_file_path(path).unwrap(), ..Track::empty() };
-    assert_eq!(file_path_to_copy(std::slice::from_ref(&song), true).as_deref(), Some(path));
-    assert_eq!(file_path_to_copy(std::slice::from_ref(&song), false), None);
-    assert_eq!(file_path_to_copy(&[song.clone(), song.clone()], true), None);
-    assert_eq!(file_path_to_copy(&[], true), None);
+    assert_eq!(file_paths_to_copy(std::slice::from_ref(&song), true).as_deref(), Some(path));
+    assert_eq!(file_paths_to_copy(std::slice::from_ref(&song), false), None);
+    assert_eq!(file_paths_to_copy(&[], true), None);
 
     song.service = SP;
-    assert_eq!(file_path_to_copy(std::slice::from_ref(&song), true), None);
+    assert_eq!(file_paths_to_copy(std::slice::from_ref(&song), true), None);
     song.service = 0;
     song.uri = url::Url::parse("https://example.invalid/radio").unwrap();
-    assert_eq!(file_path_to_copy(std::slice::from_ref(&song), true), None);
+    assert_eq!(file_paths_to_copy(std::slice::from_ref(&song), true), None);
     let invalid = if cfg!(windows) { "file:///C:/a%00b.wav" } else { "file:///a%00b.wav" };
     song.uri = url::Url::parse(invalid).unwrap();
-    assert_eq!(file_path_to_copy(&[song], true), None);
+    assert_eq!(file_paths_to_copy(&[song], true), None);
+}
+
+#[test]
+fn copying_selected_file_paths_keeps_order_and_repeats() {
+    let (first, second, multiline) = if cfg!(windows) {
+        (r"C:\Music\Z Café #1 50%.wav", r"D:\Other Music\A.wav", "file:///C:/Music/a%0Ab.wav")
+    } else {
+        ("/music/Z Café #1 50%.wav", "/other music/A.wav", "file:///music/a%0Ab.wav")
+    };
+    let local = |path| Track { uri: url::Url::from_file_path(path).unwrap(), ..Track::empty() };
+    let mut songs = [local(first), local(second), local(first)];
+    assert_eq!(file_paths_to_copy(&songs, true), Some(format!("{first}\n{second}\n{first}")));
+    assert_eq!(file_paths_to_copy(&songs, false), None);
+
+    songs[2].service = SP;
+    assert_eq!(file_paths_to_copy(&songs, true), None);
+    songs[2].service = 0;
+    songs[2].uri = url::Url::parse(multiline).unwrap();
+    assert_eq!(file_paths_to_copy(&songs, true), None);
 }
 
 #[test]

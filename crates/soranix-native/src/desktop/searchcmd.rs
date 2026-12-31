@@ -4,10 +4,15 @@
 //! Spotify knows them. Everywhere else their words are searched, and only the results that fit
 //! are kept, with no extra requests.
 use super::queue::Track;
+use std::sync::LazyLock;
 
 const NAMES: [&str; 10] = [
     "artist", "album", "track", "song", "title", "year", "genre", "tag", "isrc", "upc",
 ];
+static ARTIST_SEPARATOR: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // A guest marker starts after a space or an opening bracket.
+    regex::Regex::new(r"(?i)[,&•;]|[\s(\[](?:feat|ft)\.").unwrap()
+});
 pub const NOTE: &str = "Some of these commands don't work here, so only their words were searched.";
 
 #[derive(Debug, PartialEq)]
@@ -172,16 +177,30 @@ impl Search {
 fn has(text: &str, v: &str) -> bool {
     format!(" {} ", plain(text)).contains(&format!(" {} ", plain(v)))
 }
+/// Album subtitles sometimes put the release type or year next to the artist credit.
+fn album_credit(subtitle: &str) -> &str {
+    let mut credit = subtitle.trim();
+    if let Some((by, year)) = credit.rsplit_once('•') {
+        if year.trim().len() == 4 && years(year).is_some() {
+            credit = by.trim_end();
+        }
+    }
+    if let Some((kind, by)) = credit.split_once('•') {
+        if ["album", "single", "ep"].iter().any(|k| kind.trim().eq_ignore_ascii_case(k)) {
+            credit = by.trim_start();
+        }
+    }
+    credit
+}
 /// Whether a result fits, or `None` when it says nothing about it.
 fn fits(t: &Track, c: &Cmd) -> Option<bool> {
     let text = |s: &str| (!s.trim().is_empty()).then(|| has(s, &c.value));
     match c.name {
         "artist" => {
-            // Album and playlist cards say "Album • Artist • 1999" there.
-            let by = if t.kind == "artist" {
-                &t.title
-            } else {
-                &t.artist
+            let by = match t.kind.as_str() {
+                "artist" => &t.title,
+                "album" => album_credit(&t.artist),
+                _ => &t.artist,
             };
             if by.trim().is_empty() {
                 return None;
@@ -189,9 +208,8 @@ fn fits(t: &Track, c: &Cmd) -> Option<bool> {
             if !c.exact {
                 return Some(has(by, &c.value));
             }
-            let lower = by.replace("feat.", ",").replace("ft.", ",");
             let want = plain(&c.value);
-            Some(plain(by) == want || lower.split([',', '&', '•', ';']).any(|a| plain(a) == want))
+            Some(plain(by) == want || ARTIST_SEPARATOR.split(by.trim()).any(|a| plain(a) == want))
         }
         "album" => text(if t.kind == "album" {
             &t.title
@@ -237,6 +255,52 @@ mod tests {
         assert_eq!(Search::parse("year:1994").words(), "1994");
         assert_eq!(Search::parse("naïve ☂ album:x").words(), "naïve ☂ x");
     }
+    #[test]
+    fn quoted_artist_search_finds_a_guest_with_an_uppercase_credit() {
+        let search = Search::parse(r#"artist:"sigur ros""#);
+        for credit in ["Lead feat. Sigur Rós", "Lead FEAT. Sigur Rós", "Lead Ft. Sigur Rós"] {
+            let rows = vec![song("Track", credit, ""), song("Other Track", "Sigur Rós Trio", "")];
+            let (matches, unused) = search.keep(rows);
+            let artists: Vec<_> = matches.iter().map(|t| t.artist.as_str()).collect();
+            assert_eq!(artists, [credit]);
+            assert!(!unused);
+        }
+    }
+    #[test]
+    fn quoted_artist_search_does_not_split_a_word_at_ft() {
+        let rows = vec![
+            song("First", "Daft. Punk", ""),
+            song("Second", "Lead FT. Punk", ""),
+            song("Third", "Lead (feat. Punk)", ""),
+            song("Fourth", "Lead [feat. Punk]", ""),
+        ];
+        let (matches, unused) = Search::parse(r#"artist:"Punk""#).keep(rows);
+        let titles: Vec<_> = matches.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Second", "Third", "Fourth"]);
+        assert!(!unused);
+    }
+    #[test]
+    fn an_album_subtitle_does_not_match_its_type_or_year_as_an_artist() {
+        let album = |title: &str, by: &str| Track { kind: "album".into(), ..song(title, by, "") };
+        let rows = [
+            album("First", "Album • Band • 1994"),
+            album("Second", "Band • 2024"),
+            album("Third", "1994"),
+            album("Fourth", "Single • Other Band • 2020"),
+        ];
+        for (query, expected) in [
+            (r#"artist:"Album""#, vec![]),
+            ("artist:1994", vec!["Third"]),
+            (r#"artist:"Band""#, vec!["First", "Second"]),
+            (r#"artist:"Other Band""#, vec!["Fourth"]),
+        ] {
+            let (matches, unused) = Search::parse(query).keep(rows.to_vec());
+            let titles: Vec<_> = matches.iter().map(|t| t.title.as_str()).collect();
+            assert_eq!(titles, expected, "{query}");
+            assert!(!unused);
+        }
+    }
+
     #[test]
     fn only_results_that_fit_are_kept() {
         let rows = || {

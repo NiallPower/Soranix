@@ -365,6 +365,15 @@ impl View {
     pub fn on_map(&self, f: impl Fn() + 'static) {
         self.area.connect_map(move |_| f());
     }
+    pub fn on_context_menu(&self, open: impl Fn() -> bool + 'static) {
+        self.area.connect_button_press_event(move |_, event| {
+            if event.triggers_context_menu() && open() {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
     pub fn moving(&self) -> bool {
         self.turn.get().is_some() || self.glide.get().is_some() || self.coming.get().is_some()
     }

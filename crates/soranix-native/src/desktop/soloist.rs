@@ -74,6 +74,66 @@ fn find(dir: &Path, depth: u32) -> Option<PathBuf> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .find_map(|e| find(&e.path(), depth - 1))
 }
+/// Spotify turns loud songs down ("normalize volume", on unless told otherwise). The other
+/// services come as they are, so the same volume would be quieter here: it's switched off.
+const LOUDNESS: &str = "--volume-normalization";
+const LOUDNESS_PREF: &str = "audio.normalize_v2=";
+/// Builds from before the end of December 2026 don't know the option and wouldn't start with it.
+/// Asked once for every build: the answer takes most of a second.
+async fn knows_loudness(exe: &Path, dir: &Path) -> bool {
+    let build = std::fs::metadata(exe).ok().and_then(|m| {
+        let made = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(format!("{}-{}", m.len(), made.as_secs()))
+    });
+    let (kept, build) = (dir.join("loudness.txt"), build.unwrap_or_default());
+    if let Ok(said) = std::fs::read_to_string(&kept) {
+        if let Some((_, known)) = said.trim().split_once(' ').filter(|(b, _)| *b == build) {
+            return known == "yes";
+        }
+    }
+    let help = tokio::process::Command::new(exe)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(help)) = tokio::time::timeout(Duration::from_secs(5), help).await else {
+        return false;
+    };
+    let known = [help.stdout, help.stderr].iter().any(|s| String::from_utf8_lossy(s).contains(LOUDNESS));
+    let known_word = if known { "yes" } else { "no" };
+    diary(&format!("Spotify's player can be told not to turn loud songs down: {known_word}"));
+    let _ = std::fs::write(kept, format!("{build} {known_word}"));
+    known
+}
+/// The same in the settings Soloist reads when it starts, which every build knows. Everything
+/// else in them stays.
+fn full_loudness(data: &Path) {
+    let settings = data.join("settings");
+    if std::fs::create_dir_all(&settings).is_err() {
+        return;
+    }
+    let users = std::fs::read_dir(settings.join("Users")).into_iter().flatten().flatten();
+    let users = users.map(|u| u.path().join("prefs")).filter(|p| p.is_file());
+    for file in std::iter::once(settings.join("prefs")).chain(users) {
+        let old = match std::fs::read_to_string(&file) {
+            Ok(old) => old,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => continue,
+        };
+        let mut new: String = old
+            .lines()
+            .filter(|l| !l.starts_with(LOUDNESS_PREF))
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        new.push_str(LOUDNESS_PREF);
+        new.push_str("false\n");
+        if new != old {
+            let part = file.with_extension("soranix");
+            let _ = std::fs::write(&part, new).and_then(|()| std::fs::rename(&part, &file));
+        }
+    }
+}
 /// Fetches Spotify's current build. `part` gets how much of it is here, in percent.
 async fn download(part: Arc<AtomicU32>) -> std::result::Result<(), String> {
     let lost = |_| "Couldn't reach Spotify's download server".to_string();
@@ -782,8 +842,11 @@ async fn start(
     let _ = std::fs::create_dir_all(&cache);
     let port_file = data.join("ws.port");
     let _ = std::fs::remove_file(&port_file);
+    full_loudness(&data);
+    let loudness: &[&str] = if knows_loudness(exe, dir).await { &[LOUDNESS, "off"] } else { &[] };
     let child = Command::new(exe)
         .args(["--device-name", DEVICE, "--initial-volume", "100"])
+        .args(loudness)
         .args(["--ws", "127.0.0.1:0", "--api-key", key])
         .arg("--data-dir")
         .arg(&data)
@@ -845,6 +908,7 @@ async fn start(
 fn command(name: &str) -> Value {
     json!({"type": "command", "command": name})
 }
+const VOLUME_RESTS: Duration = Duration::from_secs(1);
 async fn talk(port: u16, w: &mut Wires) -> Option<()> {
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -865,7 +929,8 @@ async fn talk(port: u16, w: &mut Wires) -> Option<()> {
     // Soloist doesn't always say when a seek is done.
     let mut open_at: Option<tokio::time::Instant> = None;
     let never = Duration::from_secs(86_400);
-    let mut volume_at = Instant::now();
+    // Turned down in another Spotify app: back to full once that slider rests.
+    let mut full_at: Option<tokio::time::Instant> = None;
     loop {
         let soon = |t: Option<tokio::time::Instant>| {
             t.unwrap_or_else(|| tokio::time::Instant::now() + never)
@@ -952,6 +1017,12 @@ async fn talk(port: u16, w: &mut Wires) -> Option<()> {
                     None => {}
                 }
             }
+            _ = tokio::time::sleep_until(soon(full_at)) => {
+                full_at = None;
+                let mut c = command("set_volume");
+                c["volume"] = json!(100);
+                ws.send(Message::Text(c.to_string().into())).await.ok()?
+            }
             _ = tokio::time::sleep_until(soon(open_at)) => {
                 open_at = None;
                 w.sound.seeking.store(false, Relaxed)
@@ -961,15 +1032,10 @@ async fn talk(port: u16, w: &mut Wires) -> Option<()> {
                 let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                 // Somebody turned it down in another Spotify app: here Soranix does that, and
                 // its equalizer needs the whole signal.
-                if v["type"] == "volume_changed"
-                    && v["volume"].as_f64().is_some_and(|n| (1. ..100.).contains(&n))
-                    && !w.sound.direct.load(Relaxed)
-                    && volume_at.elapsed() > Duration::from_secs(2)
-                {
-                    volume_at = Instant::now();
-                    let mut c = command("set_volume");
-                    c["volume"] = json!(100);
-                    ws.send(Message::Text(c.to_string().into())).await.ok()?
+                if v["type"] == "volume_changed" {
+                    full_at = (v["volume"].as_f64().is_some_and(|n| (1. ..100.).contains(&n))
+                        && !w.sound.direct.load(Relaxed))
+                    .then(|| tokio::time::Instant::now() + VOLUME_RESTS)
                 }
                 let mut out = vec![];
                 for h in f.on(&v) {
@@ -2278,6 +2344,66 @@ mod tests {
         assert!(s.restore(&[0.5 * DOWN]).is_none(), "and it stays shut");
         s.gain.store((1. / DOWN).to_bits(), Relaxed);
         assert!(s.restore(&[f32::NAN, f32::INFINITY]).is_none());
+    }
+    #[test]
+    fn spotify_does_not_turn_songs_down() {
+        let data = std::env::temp_dir().join(format!("soranix-loudness-{}", std::process::id()));
+        let user = data.join("settings/Users/somebody-user");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("prefs"), "app.locale=\"en\"\naudio.normalize_v2=true\naudio.x=1\n").unwrap();
+        for _ in 0..2 {
+            full_loudness(&data);
+            let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+            assert_eq!(read(user.join("prefs")), "app.locale=\"en\"\naudio.x=1\naudio.normalize_v2=false\n");
+            assert_eq!(read(data.join("settings/prefs")), "audio.normalize_v2=false\n");
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+    /// With `SORANIX_SOLOIST` naming a real one: only its help text is asked for.
+    #[tokio::test]
+    #[ignore = "needs Spotify's player"]
+    async fn a_real_build_is_asked_once() {
+        let exe = PathBuf::from(std::env::var("SORANIX_SOLOIST").unwrap());
+        let dir = std::env::temp_dir().join(format!("soranix-build-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = Instant::now();
+        let first = knows_loudness(&exe, &dir).await;
+        let asked = from.elapsed();
+        let from = Instant::now();
+        assert_eq!(knows_loudness(&exe, &dir).await, first);
+        println!("knows it: {first}, asked in {asked:.1?}, then {:.1?}", from.elapsed());
+        assert!(dir.join("loudness.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// Turned down on the phone, right after the start and more than once: full again.
+    #[tokio::test]
+    async fn volume_from_another_app_does_not_stay() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (_tx, rx) = unbounded_channel();
+        let (news, _heard) = unbounded_channel();
+        let mut w = Wires {
+            rx,
+            news,
+            clock: Default::default(),
+            sound: Arc::new(Sound::new(Default::default())),
+            pid: Default::default(),
+        };
+        tokio::spawn(async move { talk(port, &mut w).await });
+        let (stream, _) = server.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for round in [vec![60, 40, 20], vec![50]] {
+            for n in round {
+                let said = json!({"type": "volume_changed", "volume": n});
+                ws.send(Message::Text(said.to_string().into())).await.unwrap()
+            }
+            let told = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+            let Some(Ok(Message::Text(t))) = told.unwrap() else { panic!() };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_eq!((v["command"].as_str(), v["volume"].as_f64()), (Some("set_volume"), Some(100.)));
+            let more = tokio::time::timeout(VOLUME_RESTS + Duration::from_millis(200), ws.next());
+            assert!(more.await.is_err(), "told once");
+        }
     }
     /// Something that answers like Soloist, on this computer.
     #[tokio::test]
