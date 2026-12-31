@@ -63,6 +63,7 @@ Yodalus: Yandex Music, Russian
 SDNick484: support for Linux distribution packages
 ktxed: sharp sizes on Retina screens
 nowimhere3: MilkDrop fullscreen across two screens
+jayjay9191: cleaner window titles in modern skins
 
 MUSIC
 Spotify: librespot, or the matching song on YouTube Music without Premium

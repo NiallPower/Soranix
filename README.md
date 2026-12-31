@@ -525,6 +525,7 @@ Thanks to everyone who helped build Soranix.
 <a href="https://github.com/SDNick484" title="SDNick484"><img src="https://avatars.githubusercontent.com/u/1127798?s=144&v=4" width="72" height="72" alt="SDNick484"></a>
 <a href="https://github.com/ktxed" title="ktxed"><img src="https://avatars.githubusercontent.com/u/6363327?s=144&v=4" width="72" height="72" alt="ktxed"></a>
 <a href="https://github.com/nowimhere3" title="nowimhere3"><img src="https://avatars.githubusercontent.com/u/227704344?s=144&v=4" width="72" height="72" alt="nowimhere3"></a>
+<a href="https://github.com/jayjay9191" title="jayjay9191"><img src="https://avatars.githubusercontent.com/u/320797297?s=144&v=4" width="72" height="72" alt="jayjay9191"></a>
 </p>
 
 - **[mixooo](https://github.com/mixooo)**: made Soranix, and brought its features to Rust
@@ -544,6 +545,7 @@ Thanks to everyone who helped build Soranix.
 - **[SDNick484](https://github.com/SDNick484)**: support for Linux distribution packages
 - **[ktxed](https://github.com/ktxed)**: sharp sizes on Retina screens
 - **[nowimhere3](https://github.com/nowimhere3)**: MilkDrop fullscreen across two screens
+- **[jayjay9191](https://github.com/jayjay9191)**: cleaner window titles in modern skins
 
 The Rust version is based on [Alanquintana0/SonarixRust](https://github.com/Alanquintana0/SonarixRust). The history of Soranix (Electron) is part of this branch, too, so everyone who worked on it is among the contributors.
 
