@@ -1,15 +1,16 @@
 //! What a Mac expects of an app: a menu bar, and an end when the Dock or the system asks for it.
 //! GTK alone makes no menu, and never tells AppKit that the launch is done. Until then AppKit
-//! listens to nobody, so "Quit" in the Dock did nothing.
+//! listens to nobody, so "Quit" in the Dock did nothing. And the `soranix://` links of the SoundCloud
+//! sign-in: macOS brings them as an event, not on the command line.
 use super::*;
 use objc2::{
     define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObject},
-    sel, MainThreadMarker, MainThreadOnly,
+    sel, Encoding, MainThreadMarker, MainThreadOnly, RefEncode,
 };
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem};
-use objc2_foundation::{NSAppleEventManager, NSString};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSWorkspace};
+use objc2_foundation::{ns_string, NSAppleEventDescriptor, NSAppleEventManager, NSBundle, NSString, NSURL};
 
 type Action = Rc<dyn Fn(&Rc<App>)>;
 
@@ -18,6 +19,8 @@ thread_local! {
     /// What the menu's items do, by their tag.
     static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
     static TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
+    /// The app that had the `soranix://` links before the sign-in that waits.
+    static BEFORE: RefCell<Option<Retained<NSURL>>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -52,6 +55,20 @@ define_class!(
         fn quit_event(&self, _: &AnyObject, _: &AnyObject) {
             later(end)
         }
+        /// The browser opened a `soranix://` link.
+        #[unsafe(method(linkEvent:reply:))]
+        fn link_event(&self, event: &NSAppleEventDescriptor, _: &AnyObject) {
+            let what = u32::from_be_bytes(*b"----");
+            // SAFETY: takes a keyword, gives a descriptor or nothing.
+            let link: Option<Retained<NSAppleEventDescriptor>> =
+                unsafe { msg_send![event, paramDescriptorForKeyword: what] };
+            let link = link.and_then(|l| l.stringValue()).map(|l| l.to_string());
+            if let Some(link) = link.filter(|l| l.starts_with(sc_login::LINKS)) {
+                later(move |a| {
+                    a.open_args(&[link]);
+                })
+            }
+        }
     }
 );
 
@@ -79,6 +96,54 @@ fn end(a: &Rc<App>) {
         }
     }
     a.exit()
+}
+
+/// What AppKit tells when it is done. Nobody listens here, so there is never one.
+#[repr(C)]
+struct Done(std::ffi::c_void);
+// SAFETY: only used for a pointer to a block, and that one is null.
+unsafe impl RefEncode for Done {
+    const ENCODING_REF: Encoding = Encoding::Block;
+}
+/// Another Soranix, like the Electron version, may have the links too: macOS gives them to one app.
+fn give_links_to(app: &NSURL) {
+    let none: *const Done = std::ptr::null();
+    // SAFETY: the types are those of AppKit, and it may have nobody to tell.
+    let _: () = unsafe {
+        msg_send![
+            &NSWorkspace::sharedWorkspace(),
+            setDefaultApplicationAtURL: app,
+            toOpenURLsWithScheme: ns_string!("soranix"),
+            completionHandler: none,
+        ]
+    };
+}
+fn has_links() -> Option<Retained<NSURL>> {
+    NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&*NSURL::URLWithString(ns_string!("soranix://"))?)
+}
+fn same(a: &NSURL, b: &NSURL) -> bool {
+    let place = |u: &NSURL| u.path().map(|p| p.to_string());
+    place(a).is_some() && place(a) == place(b)
+}
+/// `soranix://` links come to this app while a sign-in waits for one, then go where they went before.
+pub(super) fn soranix_links(on: bool) -> Result<(), String> {
+    let bundle = NSBundle::mainBundle();
+    let me = bundle.bundleURL();
+    if !on {
+        if let Some(before) = BEFORE.take() {
+            give_links_to(&before)
+        }
+        return Ok(());
+    }
+    // (macOS only knows links from the Info.plist of an app: scripts/build-mac.sh writes it)
+    if bundle.objectForInfoDictionaryKey(ns_string!("CFBundleURLTypes")).is_none() {
+        return Err("Signing in to SoundCloud needs Soranix.app: the program alone can't get the answer.".into());
+    }
+    if let Some(other) = has_links().filter(|o| !same(o, &me)) {
+        BEFORE.set(Some(other));
+    }
+    give_links_to(&me);
+    Ok(())
 }
 
 /// The menu bar while it is made.
@@ -226,16 +291,19 @@ pub(super) fn start(a: &Rc<App>) {
     NSApplication::sharedApplication(main).finishLaunching();
     // Not AppKit's own way to quit: it ends the program at once, and nothing would be saved.
     let (class, id) = (u32::from_be_bytes(*b"aevt"), u32::from_be_bytes(*b"quit"));
-    // SAFETY: the method takes the event and its reply, and the target lives as long as the program.
-    let _: () = unsafe {
-        msg_send![
-            &NSAppleEventManager::sharedAppleEventManager(),
-            setEventHandler: &*target,
-            andSelector: sel!(quitEvent:reply:),
-            forEventClass: class,
-            andEventID: id,
-        ]
-    };
+    let link = u32::from_be_bytes(*b"GURL");
+    for (action, class, id) in [(sel!(quitEvent:reply:), class, id), (sel!(linkEvent:reply:), link, link)] {
+        // SAFETY: both methods take the event and its reply, and the target lives as long as the program.
+        let _: () = unsafe {
+            msg_send![
+                &NSAppleEventManager::sharedAppleEventManager(),
+                setEventHandler: &*target,
+                andSelector: action,
+                forEventClass: class,
+                andEventID: id,
+            ]
+        };
+    }
     // SAFETY: no window means every event, and `keys` has the type GDK asks for.
     unsafe { gtk::gdk::ffi::gdk_window_add_filter(std::ptr::null_mut(), Some(keys), std::ptr::null_mut()) };
 }
